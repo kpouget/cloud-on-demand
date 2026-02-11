@@ -1,0 +1,1607 @@
+#!/usr/bin/env python3
+"""
+IBM Cloud Linux VM Manager with GPU and Persistent Disk Support
+
+This script manages IBM Cloud VMs with L4 GPU for ML/AI workloads.
+Features:
+- Create VM with L4 GPU and Fedora Linux
+- Install custom packages on creation
+- Create user accounts
+- Shutdown VM while preserving disk
+- Recreate VM using existing disk
+- Complete resource cleanup
+
+Requirements:
+- IBM Cloud CLI installed and authenticated
+- Python packages: ibm-cloud-sdk-core, ibm-vpc, ibm-cloud-security-advisor, paramiko
+"""
+
+import json
+import os
+import sys
+import time
+import logging
+import argparse
+import yaml
+import subprocess
+import base64
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass, asdict
+from dotenv import load_dotenv
+
+# IBM Cloud SDK imports
+try:
+    from ibm_cloud_sdk_core.authenticators import IAMAuthenticator
+    from ibm_vpc import VpcV1
+    from ibm_platform_services import ResourceManagerV2, ResourceControllerV2
+except ImportError as e:
+    print(f"Error: Missing required IBM Cloud SDK packages. Install with:")
+    print("pip install ibm-cloud-sdk-core ibm-vpc ibm-platform-services python-dotenv pyyaml paramiko")
+    sys.exit(1)
+
+
+def load_secrets() -> Dict[str, str]:
+    """Load secrets from .env.secret file"""
+    secret_file = '.env.secret'
+
+    if not os.path.exists(secret_file):
+        print(f"ERROR: {secret_file} file not found!")
+        print(f"Create {secret_file} with the following content:")
+        print("VM_USERNAME=your_vm_username")
+        print("VM_PASSWORD=your_vm_password")
+        print("SSH_PUBLIC_KEY=your_ssh_public_key")
+        print("")
+        print("For security reasons, no default credentials are provided.")
+        print("Also set the IC_API_KEY environment variable with your IBM Cloud API key.")
+        sys.exit(1)
+
+    load_dotenv(secret_file)
+
+    vm_username = os.getenv('VM_USERNAME')
+    vm_password = os.getenv('VM_PASSWORD')
+    ssh_public_key = os.getenv('SSH_PUBLIC_KEY')
+
+    missing_vars = []
+    if not vm_username:
+        missing_vars.append('VM_USERNAME')
+    if not vm_password:
+        missing_vars.append('VM_PASSWORD')
+
+    if missing_vars:
+        print(f"ERROR: Required environment variables missing in {secret_file}:")
+        for var in missing_vars:
+            print(f"  - {var}")
+        print("")
+        print("Please add all required variables to your .env.secret file.")
+        print("SSH_PUBLIC_KEY is optional - will generate if not provided.")
+        sys.exit(1)
+
+    return {
+        'vm_username': vm_username,
+        'vm_password': vm_password,
+        'ssh_public_key': ssh_public_key
+    }
+
+
+def load_config() -> Dict:
+    """Load configuration from config.yaml file"""
+    config_file = 'config.yaml'
+    if os.path.exists(config_file):
+        with open(config_file, 'r') as f:
+            return yaml.safe_load(f)
+    else:
+        print(f"Warning: {config_file} not found. Using default configuration.")
+        return {}
+
+
+@dataclass
+class VMConfig:
+    """VM Configuration Parameters"""
+    project_name: str = None
+    region: str = None
+    zone: str = None
+    instance_profile: str = None
+    image_name: str = None
+    packages: List[str] = None
+    gpu_required: bool = None
+    tags: Dict[str, str] = None
+    vm_username: str = None
+    vm_password: str = None
+    ssh_public_key: str = None
+    api_key: str = None
+    user_data_script: str = None
+
+    def __post_init__(self):
+        # Load configuration from files
+        config_data = load_config()
+        secrets_data = load_secrets()
+
+        # Apply configuration values with fallbacks
+        self.project_name = self.project_name or config_data.get('project_name', 'ml-gpu-vm')
+        self.region = self.region or config_data.get('region', 'us-south')
+        self.zone = self.zone or config_data.get('zone', 'us-south-1')
+
+        # L4 GPU instance profile - using gx3-16x1x80 or similar with L4
+        self.instance_profile = self.instance_profile or config_data.get('instance_profile', 'gx3-16x1x80')
+
+        # Linux image - force Ubuntu for stability
+        self.image_name = self.image_name or config_data.get('image_name', 'ibm-ubuntu-22-04-minimal-amd64-3')
+
+        self.gpu_required = self.gpu_required if self.gpu_required is not None else config_data.get('gpu_required', True)
+
+        # Load API key from environment
+        self.api_key = self.api_key or os.getenv('IC_API_KEY')
+        if not self.api_key:
+            print("ERROR: IC_API_KEY environment variable is required!")
+            print("Set it with: export IC_API_KEY=your_ibm_api_key")
+            print("Or get your API key from: https://cloud.ibm.com/iam/apikeys")
+            sys.exit(1)
+
+        # Load credentials from secrets
+        self.vm_username = self.vm_username or secrets_data['vm_username']
+        self.vm_password = self.vm_password or secrets_data['vm_password']
+        self.ssh_public_key = self.ssh_public_key or secrets_data.get('ssh_public_key')
+
+        # Package installation list
+        if self.packages is None:
+            self.packages = config_data.get('packages', [
+                'git', 'curl', 'wget', 'htop', 'tmux', 'vim',
+                'python3', 'python3-pip', 'python3-venv',
+                'nvidia-driver', 'nvidia-utils', 'cuda',
+                'docker', 'podman'
+            ])
+
+        # Handle tags
+        if self.tags is None:
+            self.tags = config_data.get('tags', {
+                'project': 'ml-gpu',
+                'user': 'ai-researcher',
+                'purpose': 'gpu-computing'
+            })
+
+        # Generate user data script
+        self._generate_user_data_script()
+
+    def _generate_user_data_script(self):
+        """Generate cloud-init user data script for VM setup"""
+        packages_str = ' '.join(self.packages) if self.packages else ''
+
+        ssh_key_section = ""
+        if self.ssh_public_key:
+            ssh_key_section = f"""    ssh_authorized_keys:
+      - {self.ssh_public_key}"""
+        else:
+            ssh_key_section = ""
+
+        # CentOS cloud-init with complete configuration
+        self.user_data_script = f"""#cloud-config
+
+# Enable password authentication for CentOS
+ssh_pwauth: true
+disable_root: false
+
+# Set passwords for default CentOS user and root
+chpasswd:
+  list: |
+    centos:{self.vm_password}
+    root:{self.vm_password}
+  expire: false
+
+# Create our custom user
+users:
+  - name: {self.vm_username}
+    groups: [wheel]
+    shell: /bin/bash
+    sudo: ['ALL=(ALL) NOPASSWD:ALL']
+    plain_text_passwd: {self.vm_password}
+
+# Simple test server and SSH configuration
+runcmd:
+  - 'echo "=== CENTOS CLOUD-INIT START $(date) ===" > /tmp/centos-debug'
+  - 'echo "Starting test HTTP server..." >> /tmp/centos-debug'
+  - 'mkdir -p /tmp/webserver'
+  - 'echo "CLOUD-INIT WORKING on $(date)" > /tmp/webserver/index.html'
+  - 'cd /tmp/webserver && python3 -m http.server 8888 &'
+  - 'echo "HTTP server started on port 8888" >> /tmp/centos-debug'
+  - 'echo "Configuring SSH for password auth..." >> /tmp/centos-debug'
+  - "sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config"
+  - "sed -i 's/#PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config"
+  - 'grep -q "PasswordAuthentication yes" /etc/ssh/sshd_config || echo "PasswordAuthentication yes" >> /etc/ssh/sshd_config'
+  - 'systemctl restart sshd'
+  - 'echo "SSH restarted" >> /tmp/centos-debug'
+  - 'echo "SSH config check:" >> /tmp/centos-debug'
+  - 'sshd -T | grep -i passwordauth >> /tmp/centos-debug 2>&1'
+  - 'echo "Users created:" >> /tmp/centos-debug'
+  - 'getent passwd centos >> /tmp/centos-debug 2>&1'
+  - 'getent passwd {self.vm_username} >> /tmp/centos-debug 2>&1'
+  - 'getent passwd root >> /tmp/centos-debug 2>&1'
+  - 'echo "=== CENTOS SETUP COMPLETE $(date) ===" >> /tmp/centos-debug'
+
+packages: []
+
+final_message: "CentOS VM ready with password authentication!"
+"""
+
+
+@dataclass
+class VMState:
+    """VM State tracking"""
+    vm_name: str
+    resource_group: str
+    vpc_id: str
+    subnet_id: str
+    security_group_id: str
+    instance_id: str
+    volume_id: str
+    floating_ip_id: str
+    created_at: str
+    vm_exists: bool = False
+
+
+class IBMCloudVMManager:
+    """IBM Cloud VM Manager with GPU and persistent disk support"""
+
+    def __init__(self, config: VMConfig):
+        self.config = config
+
+        # Initialize IBM Cloud authentication
+        self.authenticator = IAMAuthenticator(config.api_key)
+        self.vpc_client = VpcV1(authenticator=self.authenticator)
+        self.vpc_client.set_service_url(f'https://{config.region}.iaas.cloud.ibm.com/v1')
+
+        # Resource management
+        self.resource_manager = ResourceManagerV2(authenticator=self.authenticator)
+        self.resource_controller = ResourceControllerV2(authenticator=self.authenticator)
+
+        # Ensure var directories exist
+        self._ensure_var_directories()
+
+        # State file for persistence
+        self.state_file = f"var/state/{config.project_name}_state.json"
+        self.state = self._load_state()
+
+        # Setup logging
+        self._setup_logging()
+
+    def _ensure_var_directories(self):
+        """Create var and generated directories if they don't exist"""
+        var_dirs = ['var', 'var/logs', 'var/state', 'generated']
+        for var_dir in var_dirs:
+            if not os.path.exists(var_dir):
+                os.makedirs(var_dir, exist_ok=True)
+
+    def _setup_logging(self):
+        """Setup logging configuration"""
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[
+                logging.FileHandler(f"var/logs/{self.config.project_name}.log"),
+                logging.StreamHandler(sys.stdout)
+            ]
+        )
+
+        # Reduce IBM SDK logging verbosity
+        logging.getLogger('ibm_cloud_sdk_core').setLevel(logging.WARNING)
+        logging.getLogger('urllib3').setLevel(logging.WARNING)
+
+        self.logger = logging.getLogger(__name__)
+
+    def _load_state(self) -> Optional[VMState]:
+        """Load VM state from file"""
+        if os.path.exists(self.state_file):
+            try:
+                with open(self.state_file, 'r') as f:
+                    data = json.load(f)
+                    return VMState(**data)
+            except (json.JSONDecodeError, TypeError) as e:
+                self.logger.warning(f"Could not load state file: {e}")
+        return None
+
+    def _save_state(self, state: VMState):
+        """Save VM state to file"""
+        try:
+            with open(self.state_file, 'w') as f:
+                json.dump(asdict(state), f, indent=2)
+            self.state = state
+        except Exception as e:
+            self.logger.error(f"Could not save state: {e}")
+
+    def _update_state(self, **kwargs):
+        """Update current state with new values and save immediately"""
+        if self.state:
+            for key, value in kwargs.items():
+                if hasattr(self.state, key):
+                    setattr(self.state, key, value)
+                else:
+                    self.logger.warning(f"Unknown state attribute: {key}")
+            self._save_state(self.state)
+        else:
+            # Create new state if none exists
+            names = self._get_resource_names()
+            self.state = VMState(
+                vm_name=kwargs.get('vm_name', names['vm_name']),
+                resource_group=kwargs.get('resource_group', names['resource_group']),
+                vpc_id=kwargs.get('vpc_id', ''),
+                subnet_id=kwargs.get('subnet_id', ''),
+                security_group_id=kwargs.get('security_group_id', ''),
+                instance_id=kwargs.get('instance_id', ''),
+                volume_id=kwargs.get('volume_id', ''),
+                floating_ip_id=kwargs.get('floating_ip_id', ''),
+                created_at=kwargs.get('created_at', datetime.now().isoformat()),
+                vm_exists=kwargs.get('vm_exists', False)
+            )
+            self._save_state(self.state)
+
+    def _get_resource_names(self) -> Dict[str, str]:
+        """Generate resource names based on project name"""
+        base_name = self.config.project_name.replace('_', '-')
+        return {
+            'resource_group': f"{base_name}-rg",
+            'vm_name': f"{base_name}-gpu-vm",
+            'vpc_name': f"{base_name}-vpc",
+            'subnet_name': f"{base_name}-subnet",
+            'security_group_name': f"{base_name}-sg",
+            'volume_name': f"{base_name}-volume",
+            'floating_ip_name': f"{base_name}-fip"
+        }
+
+    def _format_duration(self, seconds: float) -> str:
+        """Format duration in a human-readable way"""
+        if seconds < 60:
+            return f"{seconds:.1f} seconds"
+        elif seconds < 3600:
+            minutes = seconds / 60
+            return f"{minutes:.1f} minutes ({seconds:.1f} seconds)"
+        else:
+            hours = seconds / 3600
+            minutes = (seconds % 3600) / 60
+            return f"{hours:.1f} hours, {minutes:.1f} minutes ({seconds:.1f} seconds)"
+
+    def _log_operation_start(self, operation: str) -> float:
+        """Log operation start and return start time"""
+        start_time = time.time()
+        self.logger.info(f"🚀 Starting {operation} at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        return start_time
+
+    def _log_operation_end(self, operation: str, start_time: float):
+        """Log operation completion with duration"""
+        end_time = time.time()
+        duration = end_time - start_time
+        formatted_duration = self._format_duration(duration)
+        self.logger.info(f"✅ {operation} completed in {formatted_duration}")
+
+    def validate_configuration(self) -> bool:
+        """Validate configuration before creating resources"""
+        self.logger.info("🔍 Validating configuration...")
+
+        # Check required files exist
+        if not os.path.exists('.env.secret'):
+            self.logger.error("❌ .env.secret not found")
+            return False
+
+        # Test IBM Cloud connectivity
+        try:
+            self.vpc_client.list_vpcs()
+            self.logger.info("✅ IBM Cloud connectivity validated")
+        except Exception as e:
+            self.logger.error(f"❌ IBM Cloud connectivity failed: {e}")
+            return False
+
+        # Check GPU profile availability
+        try:
+            profiles = self.vpc_client.list_instance_profiles().get_result()
+            gpu_profiles = [p for p in profiles['profiles']
+                          if 'gpu' in p['name'].lower() or 'gx' in p['name'].lower()]
+
+            if not any(p['name'] == self.config.instance_profile for p in gpu_profiles):
+                self.logger.warning(f"⚠️ GPU profile '{self.config.instance_profile}' not found in available profiles")
+                self.logger.info("Available GPU profiles:")
+                for profile in gpu_profiles:
+                    self.logger.info(f"  - {profile['name']}")
+        except Exception as e:
+            self.logger.warning(f"Could not validate GPU profile: {e}")
+
+        if len(self.config.project_name) == 0:
+            self.logger.error("❌ Project name cannot be empty")
+            return False
+
+        self.logger.info("✅ Configuration validation passed")
+        return True
+
+    def check_resource_availability(self) -> bool:
+        """Check if requested resources are available without creating them"""
+        self.logger.info("🔍 Checking resource availability...")
+
+        try:
+            # Check instance profile availability in the zone
+            self.logger.info(f"Checking instance profile '{self.config.instance_profile}' in zone '{self.config.zone}'...")
+
+            # List instance profiles
+            profiles_response = self.vpc_client.list_instance_profiles().get_result()
+            available_profiles = [p['name'] for p in profiles_response['profiles']]
+
+            if self.config.instance_profile not in available_profiles:
+                self.logger.error(f"❌ Instance profile '{self.config.instance_profile}' not found")
+                self.logger.info("Available profiles:")
+                for profile in available_profiles:
+                    self.logger.info(f"  - {profile}")
+                return False
+
+            # Get profile details
+            profile_details = next(p for p in profiles_response['profiles'] if p['name'] == self.config.instance_profile)
+            self.logger.info(f"✅ Profile found: {profile_details['name']}")
+            self.logger.info(f"   vCPUs: {profile_details.get('vcpu_count', 'N/A')}")
+            self.logger.info(f"   Memory: {profile_details.get('memory', 'N/A')} GB")
+            if 'gpu_count' in profile_details:
+                self.logger.info(f"   GPUs: {profile_details['gpu_count']}")
+
+            # Check zone availability
+            self.logger.info(f"Checking zone availability...")
+            try:
+                zones_response = self.vpc_client.list_region_zones(self.config.region).get_result()
+                available_zones = [zone['name'] for zone in zones_response['zones']]
+
+                if self.config.zone not in available_zones:
+                    self.logger.error(f"❌ Zone '{self.config.zone}' not found in region '{self.config.region}'")
+                    self.logger.info(f"Available zones in {self.config.region}:")
+                    for zone in available_zones:
+                        self.logger.info(f"  - {zone}")
+                    return False
+
+                self.logger.info(f"✅ Zone '{self.config.zone}' available")
+
+            except Exception as e:
+                self.logger.error(f"❌ Could not check zones for region '{self.config.region}': {e}")
+                self.logger.info("💡 Check if the region name is correct")
+                return False
+
+            # Check quotas (if accessible)
+            try:
+                # Note: Quota checking might require additional permissions
+                self.logger.info("Checking quotas...")
+                # This might not be available in all accounts
+                # quotas = self.vpc_client.list_quotas().get_result()
+                # For now, just log that we're checking
+                self.logger.info("💡 Tip: Check 'ibmcloud is quotas' manually if you encounter quota errors")
+            except Exception as e:
+                self.logger.debug(f"Could not check quotas: {e}")
+
+            # Try to check capacity by attempting to get images (lightweight operation)
+            self.logger.info("Checking basic VPC service availability...")
+            images = self.vpc_client.list_images(visibility='public', limit=1).get_result()
+            if not images['images']:
+                self.logger.warning("⚠️ No public images available - this might indicate a service issue")
+            else:
+                self.logger.info("✅ VPC service responding normally")
+
+            return True
+
+        except Exception as e:
+            self.logger.error(f"❌ Error checking resource availability: {e}")
+            return False
+
+    def _generate_ssh_keys(self) -> Tuple[str, str]:
+        """Generate SSH key pair if not provided"""
+        if self.config.ssh_public_key:
+            self.logger.info("Using provided SSH public key")
+            return None, self.config.ssh_public_key
+
+        private_key_path = f"{self.config.project_name}-ssh-key"
+        public_key_path = f"{private_key_path}.pub"
+
+        if os.path.exists(private_key_path):
+            self.logger.info(f"Using existing SSH key: {private_key_path}")
+            with open(public_key_path, 'r') as f:
+                public_key = f.read().strip()
+            return private_key_path, public_key
+
+        self.logger.info("🔑 Generating new SSH key pair...")
+        try:
+            subprocess.run([
+                'ssh-keygen', '-t', 'rsa', '-b', '4096',
+                '-C', f'{self.config.vm_username}@{self.config.project_name}',
+                '-f', private_key_path,
+                '-N', ''  # No passphrase
+            ], check=True, capture_output=True)
+
+            os.chmod(private_key_path, 0o600)
+
+            with open(public_key_path, 'r') as f:
+                public_key = f.read().strip()
+
+            self.logger.info(f"✅ SSH key pair generated: {private_key_path}")
+            return private_key_path, public_key
+
+        except subprocess.CalledProcessError as e:
+            self.logger.error(f"Failed to generate SSH keys: {e}")
+            raise
+
+    def get_account_id(self) -> str:
+        """Get the current IBM Cloud account ID"""
+        try:
+            # Try to get account ID from existing resource groups first
+            resource_groups = self.resource_manager.list_resource_groups().get_result()
+            if resource_groups['resources']:
+                return resource_groups['resources'][0]['account_id']
+            else:
+                # Fallback: use IBM CLI if available
+                self.logger.debug("No existing resource groups found, trying IBM CLI")
+                result = subprocess.run(['ibmcloud', 'account', 'show', '--output', 'json'],
+                                      capture_output=True, text=True)
+                if result.returncode == 0:
+                    account_info = json.loads(result.stdout)
+                    return account_info['AccountID']
+                else:
+                    raise Exception(f"IBM CLI failed: {result.stderr}")
+        except Exception as e:
+            self.logger.error(f"Failed to get account ID: {e}")
+            raise
+
+    def create_resource_group(self) -> str:
+        """Create resource group if it doesn't exist"""
+        names = self._get_resource_names()
+        rg_name = names['resource_group']
+
+        try:
+            # List resource groups to check if it exists
+            resource_groups = self.resource_manager.list_resource_groups().get_result()
+            existing_rg = next((rg for rg in resource_groups['resources'] if rg['name'] == rg_name), None)
+
+            if existing_rg:
+                self.logger.info(f"Resource group {rg_name} already exists")
+                return existing_rg['id']
+            else:
+                self.logger.info(f"Creating resource group {rg_name}")
+                account_id = self.get_account_id()
+                rg_params = {
+                    'name': rg_name,
+                    'account_id': account_id
+                }
+                result = self.resource_manager.create_resource_group(**rg_params).get_result()
+                self.logger.info(f"Resource group {rg_name} created")
+                return result['id']
+
+        except Exception as e:
+            self.logger.error(f"Failed to create resource group: {e}")
+            raise
+
+    def create_vpc_infrastructure(self, resource_group_id: str) -> Tuple[str, str, str]:
+        """Create VPC, subnet, and security group"""
+        names = self._get_resource_names()
+
+        # Create VPC
+        self.logger.info("Creating VPC infrastructure")
+
+        # Check if VPC already exists
+        vpcs = self.vpc_client.list_vpcs().get_result()
+        existing_vpc = next((vpc for vpc in vpcs['vpcs'] if vpc['name'] == names['vpc_name']), None)
+
+        if existing_vpc:
+            self.logger.info(f"VPC {names['vpc_name']} already exists")
+            vpc_id = existing_vpc['id']
+        else:
+            vpc_params = {
+                'address_prefix_management': 'auto',
+                'classic_access': False,
+                'name': names['vpc_name'],
+                'resource_group': {'id': resource_group_id}
+            }
+
+            vpc_result = self.vpc_client.create_vpc(**vpc_params).get_result()
+            vpc_id = vpc_result['id']
+            self.logger.info(f"VPC created: {vpc_id}")
+
+        # Create subnet
+        # Check if subnet already exists
+        subnets = self.vpc_client.list_subnets().get_result()
+        existing_subnet = next((subnet for subnet in subnets['subnets'] if subnet['name'] == names['subnet_name']), None)
+
+        if existing_subnet:
+            self.logger.info(f"Subnet {names['subnet_name']} already exists")
+            subnet_id = existing_subnet['id']
+        else:
+            # Get VPC address prefixes to find compatible CIDR
+            self.logger.info("Finding compatible subnet CIDR...")
+            try:
+                address_prefixes = self.vpc_client.list_vpc_address_prefixes(vpc_id).get_result()
+
+                # Use the first available address prefix and create a /24 subnet within it
+                if address_prefixes['address_prefixes']:
+                    first_prefix = address_prefixes['address_prefixes'][0]
+                    prefix_cidr = first_prefix['cidr']
+                    self.logger.info(f"Using address prefix: {prefix_cidr}")
+
+                    # Extract network part and create /24 subnet
+                    import ipaddress
+                    network = ipaddress.ip_network(prefix_cidr)
+                    # Use the first /24 within the address prefix
+                    subnet_cidr = str(list(network.subnets(new_prefix=24))[0])
+
+                else:
+                    # Fallback to common CIDR
+                    subnet_cidr = '10.0.0.0/24'
+
+            except Exception as e:
+                self.logger.warning(f"Could not get VPC address prefixes: {e}")
+                # Use a more standard CIDR as fallback
+                subnet_cidr = '10.0.0.0/24'
+
+            self.logger.info(f"Using subnet CIDR: {subnet_cidr}")
+
+            subnet_prototype = {
+                'ipv4_cidr_block': subnet_cidr,
+                'name': names['subnet_name'],
+                'vpc': {'id': vpc_id},
+                'zone': {'name': self.config.zone},
+                'resource_group': {'id': resource_group_id}
+            }
+
+            subnet_result = self.vpc_client.create_subnet(subnet_prototype=subnet_prototype).get_result()
+            subnet_id = subnet_result['id']
+            self.logger.info(f"Subnet created: {subnet_id}")
+
+        # Create security group
+        # Check if security group already exists
+        security_groups = self.vpc_client.list_security_groups().get_result()
+        existing_sg = next((sg for sg in security_groups['security_groups'] if sg['name'] == names['security_group_name']), None)
+
+        if existing_sg:
+            self.logger.info(f"Security group {names['security_group_name']} already exists")
+            security_group_id = existing_sg['id']
+        else:
+            sg_params = {
+                'name': names['security_group_name'],
+                'vpc': {'id': vpc_id},
+                'resource_group': {'id': resource_group_id}
+            }
+
+            sg_result = self.vpc_client.create_security_group(**sg_params).get_result()
+            security_group_id = sg_result['id']
+
+            # Add security group rules (SSH, HTTP, HTTPS, Jupyter, ICMP)
+            # Using simplified format that's more likely to work
+            rules = [
+                # Inbound rules - simplified format
+                {
+                    'direction': 'inbound',
+                    'protocol': 'tcp',
+                    'port_min': 22,
+                    'port_max': 22,
+                    'remote': {'cidr_block': '0.0.0.0/0'}
+                },
+                {
+                    'direction': 'inbound',
+                    'protocol': 'tcp',
+                    'port_min': 80,
+                    'port_max': 80,
+                    'remote': {'cidr_block': '0.0.0.0/0'}
+                },
+                {
+                    'direction': 'inbound',
+                    'protocol': 'tcp',
+                    'port_min': 443,
+                    'port_max': 443,
+                    'remote': {'cidr_block': '0.0.0.0/0'}
+                },
+                {
+                    'direction': 'inbound',
+                    'protocol': 'tcp',
+                    'port_min': 8888,
+                    'port_max': 8888,
+                    'remote': {'cidr_block': '0.0.0.0/0'}
+                },
+                {
+                    'direction': 'inbound',
+                    'protocol': 'icmp',
+                    'remote': {'cidr_block': '0.0.0.0/0'}
+                },
+                # Outbound rules - allow all
+                {
+                    'direction': 'outbound',
+                    'protocol': 'tcp',
+                    'remote': {'cidr_block': '0.0.0.0/0'}
+                },
+                {
+                    'direction': 'outbound',
+                    'protocol': 'udp',
+                    'remote': {'cidr_block': '0.0.0.0/0'}
+                },
+                {
+                    'direction': 'outbound',
+                    'protocol': 'icmp',
+                    'remote': {'cidr_block': '0.0.0.0/0'}
+                }
+            ]
+
+            # Create rules with error handling
+            for i, rule in enumerate(rules):
+                try:
+                    self.logger.info(f"Creating security group rule {i+1}/{len(rules)}: {rule['direction']} {rule['protocol']}")
+                    self.vpc_client.create_security_group_rule(security_group_id, security_group_rule_prototype=rule)
+                    self.logger.info(f"✅ Rule {i+1} created successfully")
+                except Exception as e:
+                    self.logger.error(f"❌ Failed to create security group rule {i+1}: {e}")
+                    self.logger.error(f"Rule details: {rule}")
+                    # Don't fail completely, but log the issue
+
+            self.logger.info(f"Security group created: {security_group_id}")
+
+        return vpc_id, subnet_id, security_group_id
+
+    def create_floating_ip(self, resource_group_id: str) -> str:
+        """Create floating IP for external access"""
+        names = self._get_resource_names()
+
+        # Check if floating IP already exists
+        floating_ips = self.vpc_client.list_floating_ips().get_result()
+        existing_fip = next((fip for fip in floating_ips['floating_ips'] if fip['name'] == names['floating_ip_name']), None)
+
+        if existing_fip:
+            self.logger.info(f"Floating IP {names['floating_ip_name']} already exists: {existing_fip['address']}")
+            return existing_fip['id']
+        else:
+            floating_ip_prototype = {
+                'name': names['floating_ip_name'],
+                'resource_group': {'id': resource_group_id},
+                'zone': {'name': self.config.zone}
+            }
+
+            fip_result = self.vpc_client.create_floating_ip(floating_ip_prototype=floating_ip_prototype).get_result()
+            self.logger.info(f"Floating IP created: {fip_result['address']}")
+            return fip_result['id']
+
+    def create_vm(self) -> VMState:
+        """Create the complete VM with GPU support"""
+        overall_start = self._log_operation_start("GPU VM creation process")
+
+        self.logger.info(f"Project: {self.config.project_name}")
+        self.logger.info(f"Region: {self.config.region}")
+        self.logger.info(f"Zone: {self.config.zone}")
+        self.logger.info(f"Instance Profile: {self.config.instance_profile}")
+
+        # Check if VM already exists
+        if self.state and self.state.vm_exists:
+            self.logger.warning("⚠️ VM already exists! Use 'recreate' to recreate or 'info' to check status.")
+            raise ValueError(f"VM {self.state.vm_name} already exists. Use 'python ibm_vm_manager.py recreate' instead.")
+
+        # Validate configuration
+        if not self.validate_configuration():
+            raise ValueError("Configuration validation failed - aborting VM creation")
+
+        # Check resource availability
+        if not self.check_resource_availability():
+            raise ValueError("Resource availability check failed - aborting VM creation")
+
+        # Generate SSH keys
+        private_key_path, public_key = self._generate_ssh_keys()
+
+        # Create resource group
+        rg_start = time.time()
+        resource_group_id = self.create_resource_group()
+        self.logger.info(f"⏱️ Resource group created in {self._format_duration(time.time() - rg_start)}")
+
+        # Save initial state
+        names = self._get_resource_names()
+        self._update_state(
+            resource_group=resource_group_id,
+            created_at=datetime.now().isoformat()
+        )
+
+        # Create VPC infrastructure
+        network_start = self._log_operation_start("VPC infrastructure creation")
+        vpc_id, subnet_id, security_group_id = self.create_vpc_infrastructure(resource_group_id)
+        self._log_operation_end("VPC infrastructure creation", network_start)
+
+        # Create floating IP
+        floating_ip_id = self.create_floating_ip(resource_group_id)
+
+        # Update state with network information
+        self._update_state(
+            vpc_id=vpc_id,
+            subnet_id=subnet_id,
+            security_group_id=security_group_id,
+            floating_ip_id=floating_ip_id
+        )
+
+        # Find Linux image
+        self.logger.info("🔍 Searching for Linux image...")
+        images = self.vpc_client.list_images(visibility='public').get_result()
+
+        # First try to find the specific image name from config
+        linux_image = None
+        if self.config.image_name:
+            linux_image = next((img for img in images['images']
+                               if img['name'] == self.config.image_name), None)
+            if linux_image:
+                self.logger.info(f"Found specific image: {linux_image['name']}")
+
+        # If not found, try broader Linux search
+        if not linux_image:
+            self.logger.info("Specific image not found, searching for any Linux image...")
+            # Look for common Linux distributions
+            for distro in ['ubuntu', 'centos', 'rhel', 'fedora', 'debian']:
+                linux_image = next((img for img in images['images']
+                                   if distro in img['name'].lower() and
+                                      img['status'] == 'available' and
+                                      'amd64' in img['name'].lower()), None)
+                if linux_image:
+                    self.logger.info(f"Found Linux image: {linux_image['name']}")
+                    break
+
+        if not linux_image:
+            # Show available images for debugging
+            available_images = [img['name'] for img in images['images']
+                              if img['status'] == 'available' and 'amd64' in img['name'].lower()]
+            self.logger.error(f"Available Linux images: {available_images[:10]}")  # Show first 10
+            raise ValueError("Linux image not found")
+
+        # Check for existing VM instance first
+        self.logger.info("Checking for existing VM instance...")
+        instances = self.vpc_client.list_instances().get_result()
+        existing_instance = next((inst for inst in instances['instances'] if inst['name'] == names['vm_name']), None)
+
+        if existing_instance:
+            self.logger.warning(f"❌ VM '{names['vm_name']}' already exists!")
+            self.logger.info(f"Instance ID: {existing_instance['id']}")
+            self.logger.info(f"Status: {existing_instance.get('status', 'unknown')}")
+            if existing_instance.get('status') == 'running':
+                # Get floating IP if attached
+                primary_ni = existing_instance.get('primary_network_interface', {})
+                floating_ips = primary_ni.get('floating_ips', [])
+                if floating_ips:
+                    ip = floating_ips[0].get('address', 'N/A')
+                    self.logger.info(f"IP Address: {ip}")
+            raise ValueError(f"VM '{names['vm_name']}' already exists. Use 'python ibm_vm_manager.py destroy-vm' first, or 'info' to see details.")
+
+        # Check for existing boot volume
+        self.logger.info("Checking for existing boot volume...")
+        volumes = self.vpc_client.list_volumes().get_result()
+        existing_volume = next((vol for vol in volumes['volumes'] if vol['name'] == names['volume_name']), None)
+
+        # Create VM instance
+        vm_start = self._log_operation_start(f"VM '{names['vm_name']}' provisioning")
+
+        if existing_volume:
+            self.logger.info(f"Using existing boot volume: {existing_volume['name']}")
+            volume_id = existing_volume['id']
+            instance_params = {
+                'name': names['vm_name'],
+                'profile': {'name': self.config.instance_profile},
+                'zone': {'name': self.config.zone},
+                'vpc': {'id': vpc_id},
+                'resource_group': {'id': resource_group_id},
+                'boot_volume_attachment': {
+                    'volume': {'id': volume_id},
+                    'delete_volume_on_instance_delete': False  # Preserve volume
+                },
+                'primary_network_interface': {
+                    'subnet': {'id': subnet_id},
+                    'security_groups': [{'id': security_group_id}],
+                    'allow_ip_spoofing': False
+                },
+                'user_data': base64.b64encode(self.config.user_data_script.encode()).decode(),
+                'keys': []
+            }
+        else:
+            self.logger.info("Creating new boot volume with instance...")
+            instance_params = {
+                'name': names['vm_name'],
+                'profile': {'name': self.config.instance_profile},
+                'zone': {'name': self.config.zone},
+                'vpc': {'id': vpc_id},
+                'resource_group': {'id': resource_group_id},
+                'image': {'id': linux_image['id']},  # Image specified at instance level
+                'boot_volume_attachment': {
+                    'volume': {
+                        'name': names['volume_name'],
+                        'profile': {'name': 'general-purpose'},
+                        'capacity': 100,
+                        'resource_group': {'id': resource_group_id}
+                    },
+                    'delete_volume_on_instance_delete': False  # Preserve volume
+                },
+                'primary_network_interface': {
+                    'subnet': {'id': subnet_id},
+                    'security_groups': [{'id': security_group_id}],
+                    'allow_ip_spoofing': False
+                },
+                'user_data': base64.b64encode(self.config.user_data_script.encode()).decode(),
+                'keys': []
+            }
+
+        # Add SSH key if available
+        if public_key:
+            # Create or find SSH key in IBM Cloud
+            key_name = f"{self.config.project_name}-key"
+            try:
+                keys = self.vpc_client.list_keys().get_result()
+                existing_key = next((k for k in keys['keys'] if k['name'] == key_name), None)
+
+                if not existing_key:
+                    key_params = {
+                        'name': key_name,
+                        'public_key': public_key,
+                        'resource_group': {'id': resource_group_id}
+                    }
+                    key_result = self.vpc_client.create_key(
+                        name=key_params['name'],
+                        public_key=key_params['public_key'],
+                        resource_group=key_params['resource_group']
+                    ).get_result()
+                    key_id = key_result['id']
+                else:
+                    key_id = existing_key['id']
+
+                instance_params['keys'] = [{'id': key_id}]
+
+            except Exception as e:
+                self.logger.warning(f"Failed to create SSH key: {e}")
+
+        # Create the instance
+        self.logger.info("🖥️ Submitting VM creation request...")
+        self.logger.info(f"🔍 User data length: {len(instance_params.get('user_data', ''))}")
+        self.logger.info(f"🔍 User data first 100 chars: {instance_params.get('user_data', '')[:100]}")
+
+        try:
+            instance_result = self.vpc_client.create_instance(instance_prototype=instance_params).get_result()
+        except Exception as e:
+            self.logger.error(f"Instance creation failed: {e}")
+            # Try without user_data to see if that's the issue
+            self.logger.info("Retrying without user_data...")
+            instance_params_no_userdata = instance_params.copy()
+            if 'user_data' in instance_params_no_userdata:
+                del instance_params_no_userdata['user_data']
+            instance_result = self.vpc_client.create_instance(instance_prototype=instance_params_no_userdata).get_result()
+            self.logger.warning("Instance created without user_data - cloud-init will not run!")
+        instance_id = instance_result['id']
+
+        self.logger.info("⏳ Waiting for VM to be running...")
+        max_wait_time = 600  # 10 minutes maximum
+        wait_time = 0
+        while wait_time < max_wait_time:
+            instance_status = self.vpc_client.get_instance(instance_id).get_result()
+            status = instance_status['status']
+
+            if status == 'running':
+                self.logger.info("✅ VM is running!")
+                break
+            elif status in ['failed', 'stopped']:
+                self.logger.error(f"❌ VM creation failed with status: {status}")
+                # Get more details about the failure
+                try:
+                    status_reasons = instance_status.get('status_reasons', [])
+                    if status_reasons:
+                        for reason in status_reasons:
+                            self.logger.error(f"Failure reason: {reason.get('message', 'Unknown error')}")
+                except:
+                    pass
+                raise ValueError(f"VM creation failed. Status: {status}")
+            else:
+                self.logger.info(f"Current status: {status}")
+                time.sleep(15)
+                wait_time += 15
+
+        if wait_time >= max_wait_time:
+            raise ValueError(f"VM creation timeout after {max_wait_time} seconds. Current status: {status}")
+
+        # Attach floating IP to the VM's network interface
+        self.logger.info("🔗 Attaching floating IP to VM...")
+        try:
+            instance_details = self.vpc_client.get_instance(instance_id).get_result()
+            primary_ni_id = instance_details['primary_network_interface']['id']
+
+            # Attach the floating IP
+            self.vpc_client.add_instance_network_interface_floating_ip(
+                instance_id,
+                primary_ni_id,
+                floating_ip_id
+            )
+            self.logger.info(f"✅ Floating IP attached successfully")
+
+        except Exception as e:
+            self.logger.error(f"❌ Failed to attach floating IP: {e}")
+            self.logger.warning("You may need to manually attach the floating IP in the console")
+
+        # Get the volume ID (either existing or newly created)
+        if not existing_volume:
+            # Volume was created with the instance, get ID from instance details
+            instance_details = self.vpc_client.get_instance(instance_id).get_result()
+            volume_id = instance_details['boot_volume_attachment']['volume']['id']
+            self.logger.info(f"Boot volume created: {volume_id}")
+        else:
+            self.logger.info(f"Using existing boot volume: {volume_id}")
+
+        # Verify security group attachment
+        self.logger.info("🔍 Verifying security group attachment...")
+        try:
+            instance_details = self.vpc_client.get_instance(instance_id).get_result()
+            primary_ni = instance_details['primary_network_interface']
+            attached_sgs = [sg['id'] for sg in primary_ni.get('security_groups', [])]
+
+            if security_group_id in attached_sgs:
+                self.logger.info(f"✅ Correct security group attached: {security_group_id}")
+            else:
+                self.logger.error(f"❌ Wrong security groups attached: {attached_sgs}")
+                self.logger.error(f"Expected security group: {security_group_id}")
+        except Exception as e:
+            self.logger.warning(f"Could not verify security group attachment: {e}")
+
+        self._log_operation_end(f"VM '{names['vm_name']}' provisioning", vm_start)
+
+        # Update final state
+        self._update_state(
+            instance_id=instance_id,
+            volume_id=volume_id,
+            vm_exists=True
+        )
+
+        # Get floating IP address
+        fip_info = self.vpc_client.get_floating_ip(floating_ip_id).get_result()
+        public_ip = fip_info['address']
+
+        # Save IP to file
+        self._save_ip_to_file(public_ip)
+
+        # Summary
+        self.logger.info("✅ VM and all resources created successfully!")
+        self.logger.info(f"📁 Resource Group: {resource_group_id}")
+        self.logger.info(f"🖥️ VM: {names['vm_name']} (GPU: {self.config.instance_profile})")
+        self.logger.info(f"💾 Volume: {names['volume_name']}")
+        self.logger.info(f"🌐 Public IP: {public_ip}")
+        self.logger.info(f"🔗 VPC: {names['vpc_name']}")
+        self.logger.info(f"🔒 Security Group: SSH:22, HTTP:80, HTTPS:443, Jupyter:8888")
+        self.logger.info(f"🐧 OS: Fedora with GPU drivers and ML packages")
+        self.logger.info("")
+        self.logger.info("🔑 SSH Connection:")
+        if private_key_path:
+            self.logger.info(f"   ssh -i {private_key_path} {self.config.vm_username}@{public_ip}")
+        self.logger.info(f"   ssh {self.config.vm_username}@{public_ip}  (with password)")
+
+        self._log_operation_end("GPU VM creation process", overall_start)
+
+        return self.state
+
+    def destroy_vm_keep_disk(self) -> bool:
+        """Destroy VM but keep the volume for later reuse"""
+        if not self.state or not self.state.vm_exists:
+            self.logger.warning("No VM exists to destroy")
+            return False
+
+        destroy_start = self._log_operation_start(f"VM '{self.state.vm_name}' destruction (preserving volume)")
+
+        try:
+            # Delete the instance
+            self.logger.info("🗑️ Submitting VM deletion request...")
+            self.vpc_client.delete_instance(self.state.instance_id)
+
+            # Wait for deletion to complete
+            while True:
+                try:
+                    self.vpc_client.get_instance(self.state.instance_id)
+                    time.sleep(10)
+                except Exception:
+                    break  # Instance deleted
+
+            # Update state
+            self._update_state(vm_exists=False, instance_id='')
+
+            self._log_operation_end(f"VM destruction (volume preserved)", destroy_start)
+            return True
+
+        except Exception as e:
+            self.logger.error(f"Failed to destroy VM: {e}")
+            return False
+
+    def recreate_vm_with_volume(self) -> VMState:
+        """Recreate VM using existing volume"""
+        if not self.state:
+            raise ValueError("No state found. Cannot recreate VM without existing volume state.")
+
+        if self.state.vm_exists:
+            self.logger.warning("VM already exists")
+            return self.state
+
+        if not self.state.volume_id:
+            raise ValueError("No volume ID found in state. Cannot recreate VM.")
+
+        recreate_start = self._log_operation_start(f"VM recreation with existing volume")
+
+        names = self._get_resource_names()
+
+        # Verify volume exists
+        try:
+            volume = self.vpc_client.get_volume(self.state.volume_id).get_result()
+            self.logger.info(f"Using existing volume: {volume['id']}")
+        except Exception as e:
+            raise ValueError(f"Volume {self.state.volume_id} not found: {e}")
+
+        # Generate SSH keys
+        private_key_path, public_key = self._generate_ssh_keys()
+
+        # Create VM instance with existing volume
+        instance_params = {
+            'name': names['vm_name'],
+            'profile': {'name': self.config.instance_profile},
+            'zone': {'name': self.config.zone},
+            'vpc': {'id': self.state.vpc_id},
+            'resource_group': {'id': self.state.resource_group},
+            'boot_volume_attachment': {
+                'volume': {'id': self.state.volume_id},
+                'delete_volume_on_instance_delete': False
+            },
+            'primary_network_interface': {
+                'subnet': {'id': self.state.subnet_id},
+                'security_groups': [{'id': self.state.security_group_id}]
+            }
+        }
+
+        # Add SSH key if available
+        if public_key:
+            try:
+                key_name = f"{self.config.project_name}-key"
+                keys = self.vpc_client.list_keys().get_result()
+                existing_key = next((k for k in keys['keys'] if k['name'] == key_name), None)
+
+                if existing_key:
+                    instance_params['keys'] = [{'id': existing_key['id']}]
+
+            except Exception as e:
+                self.logger.warning(f"Failed to find SSH key: {e}")
+
+        # Create the instance
+        self.logger.info("🖥️ Submitting VM recreation request...")
+        instance_result = self.vpc_client.create_instance(instance_prototype=instance_params).get_result()
+        instance_id = instance_result['id']
+
+        # Wait for VM to be running
+        self.logger.info("⏳ Waiting for VM to be running...")
+        max_wait_time = 600  # 10 minutes maximum
+        wait_time = 0
+        while wait_time < max_wait_time:
+            instance_status = self.vpc_client.get_instance(instance_id).get_result()
+            status = instance_status['status']
+
+            if status == 'running':
+                self.logger.info("✅ VM is running!")
+                break
+            elif status in ['failed', 'stopped']:
+                self.logger.error(f"❌ VM recreation failed with status: {status}")
+                # Get more details about the failure
+                try:
+                    status_reasons = instance_status.get('status_reasons', [])
+                    if status_reasons:
+                        for reason in status_reasons:
+                            self.logger.error(f"Failure reason: {reason.get('message', 'Unknown error')}")
+                except:
+                    pass
+                raise ValueError(f"VM recreation failed. Status: {status}")
+            else:
+                self.logger.info(f"Current status: {status}")
+                time.sleep(15)
+                wait_time += 15
+
+        if wait_time >= max_wait_time:
+            raise ValueError(f"VM recreation timeout after {max_wait_time} seconds. Current status: {status}")
+
+        # Attach floating IP to the VM's network interface
+        self.logger.info("🔗 Attaching floating IP to recreated VM...")
+        try:
+            instance_details = self.vpc_client.get_instance(instance_id).get_result()
+            primary_ni_id = instance_details['primary_network_interface']['id']
+
+            # Attach the floating IP
+            self.vpc_client.add_instance_network_interface_floating_ip(
+                instance_id,
+                primary_ni_id,
+                self.state.floating_ip_id
+            )
+            self.logger.info(f"✅ Floating IP attached successfully to recreated VM")
+
+        except Exception as e:
+            self.logger.error(f"❌ Failed to attach floating IP to recreated VM: {e}")
+            self.logger.warning("You may need to manually attach the floating IP in the console")
+
+        # Update state
+        self._update_state(instance_id=instance_id, vm_exists=True)
+
+        self._log_operation_end(f"VM recreation with existing volume", recreate_start)
+        return self.state
+
+    def get_vm_info(self) -> Dict:
+        """Get current VM information"""
+        if not self.state:
+            return {"status": "No VM state found"}
+
+        info = {
+            "vm_name": self.state.vm_name,
+            "resource_group": self.state.resource_group,
+            "vm_exists": self.state.vm_exists,
+            "volume_id": self.state.volume_id,
+            "created_at": self.state.created_at
+        }
+
+        if self.state.vm_exists and self.state.instance_id:
+            try:
+                instance = self.vpc_client.get_instance(self.state.instance_id).get_result()
+                info.update({
+                    "profile": instance['profile']['name'],
+                    "status": instance['status'],
+                    "zone": instance['zone']['name']
+                })
+
+                # Get floating IP
+                if self.state.floating_ip_id:
+                    fip = self.vpc_client.get_floating_ip(self.state.floating_ip_id).get_result()
+                    info["public_ip"] = fip['address']
+                    self._save_ip_to_file(fip['address'])
+
+            except Exception as e:
+                info["error"] = str(e)
+
+        return info
+
+    def _save_ip_to_file(self, ip_address: str):
+        """Save IP address to generated/host file"""
+        try:
+            with open('generated/host', 'w') as f:
+                f.write(f"{ip_address}\n")
+            self.logger.info(f"💾 IP address saved to generated/host: {ip_address}")
+        except Exception as e:
+            self.logger.warning(f"⚠️ Failed to save IP to generated/host: {e}")
+
+    def destroy_all_resources(self) -> bool:
+        """Destroy all resources including volumes"""
+        destroy_all_start = self._log_operation_start("complete resource destruction")
+
+        failed_deletions = []
+        names = self._get_resource_names()
+
+        # Find all resources by name pattern (not just from state file)
+        self.logger.info("🔍 Scanning for all resources to destroy...")
+
+        # Find instances
+        instances_to_delete = []
+        try:
+            instances = self.vpc_client.list_instances().get_result()
+            for instance in instances['instances']:
+                if instance['name'] == names['vm_name']:
+                    instances_to_delete.append(instance)
+                    self.logger.info(f"Found instance to delete: {instance['name']} ({instance['id']})")
+        except Exception as e:
+            self.logger.warning(f"Could not list instances: {e}")
+
+        # Find volumes
+        volumes_to_delete = []
+        try:
+            volumes = self.vpc_client.list_volumes().get_result()
+            for volume in volumes['volumes']:
+                if volume['name'] == names['volume_name']:
+                    volumes_to_delete.append(volume)
+                    self.logger.info(f"Found volume to delete: {volume['name']} ({volume['id']})")
+        except Exception as e:
+            self.logger.warning(f"Could not list volumes: {e}")
+
+        # Find floating IPs
+        floating_ips_to_delete = []
+        try:
+            floating_ips = self.vpc_client.list_floating_ips().get_result()
+            for fip in floating_ips['floating_ips']:
+                if fip['name'] == names['floating_ip_name']:
+                    floating_ips_to_delete.append(fip)
+                    self.logger.info(f"Found floating IP to delete: {fip['name']} ({fip['id']})")
+        except Exception as e:
+            self.logger.warning(f"Could not list floating IPs: {e}")
+
+        # Find security groups
+        security_groups_to_delete = []
+        try:
+            security_groups = self.vpc_client.list_security_groups().get_result()
+            for sg in security_groups['security_groups']:
+                if sg['name'] == names['security_group_name']:
+                    security_groups_to_delete.append(sg)
+                    self.logger.info(f"Found security group to delete: {sg['name']} ({sg['id']})")
+        except Exception as e:
+            self.logger.warning(f"Could not list security groups: {e}")
+
+        # Find subnets
+        subnets_to_delete = []
+        try:
+            subnets = self.vpc_client.list_subnets().get_result()
+            for subnet in subnets['subnets']:
+                if subnet['name'] == names['subnet_name']:
+                    subnets_to_delete.append(subnet)
+                    self.logger.info(f"Found subnet to delete: {subnet['name']} ({subnet['id']})")
+        except Exception as e:
+            self.logger.warning(f"Could not list subnets: {e}")
+
+        # Find VPCs
+        vpcs_to_delete = []
+        try:
+            vpcs = self.vpc_client.list_vpcs().get_result()
+            for vpc in vpcs['vpcs']:
+                if vpc['name'] == names['vpc_name']:
+                    vpcs_to_delete.append(vpc)
+                    self.logger.info(f"Found VPC to delete: {vpc['name']} ({vpc['id']})")
+        except Exception as e:
+            self.logger.warning(f"Could not list VPCs: {e}")
+        # Delete all discovered instances
+        for instance in instances_to_delete:
+            try:
+                self.logger.info(f"🗑️ Deleting VM instance: {instance['name']} ({instance['id']})")
+                self.logger.info(f"Instance status: {instance.get('status', 'unknown')}")
+
+                self.vpc_client.delete_instance(instance['id'])
+
+                # Wait for deletion to complete
+                self.logger.info("⏳ Waiting for instance deletion...")
+                while True:
+                    try:
+                        inst_status = self.vpc_client.get_instance(instance['id']).get_result()
+                        status = inst_status.get('status', 'unknown')
+                        self.logger.info(f"Instance status: {status}")
+                        time.sleep(10)
+                    except Exception as e:
+                        if "404" in str(e):
+                            self.logger.info("✅ Instance successfully deleted")
+                            break
+                        else:
+                            self.logger.warning(f"Error checking instance status: {e}")
+                            time.sleep(10)
+
+                # Wait for network cleanup
+                self.logger.info("⏳ Waiting for network interfaces cleanup...")
+                time.sleep(15)
+
+            except Exception as e:
+                self.logger.error(f"❌ Failed to delete instance: {e}")
+                failed_deletions.append(f"Instance ({instance['id']}): {str(e)}")
+
+        # Delete all discovered volumes
+        for volume in volumes_to_delete:
+            try:
+                self.logger.info(f"🗑️ Deleting volume: {volume['name']} ({volume['id']})")
+                self.vpc_client.delete_volume(volume['id'])
+            except Exception as e:
+                if "404" in str(e) or "not found" in str(e).lower():
+                    self.logger.info("Volume already deleted or not found")
+                else:
+                    self.logger.error(f"❌ Failed to delete volume: {e}")
+                    failed_deletions.append(f"Volume ({volume['id']}): {str(e)}")
+
+        # Delete all discovered floating IPs
+        for fip in floating_ips_to_delete:
+            try:
+                self.logger.info(f"🗑️ Deleting floating IP: {fip['name']} ({fip['id']})")
+                self.vpc_client.delete_floating_ip(fip['id'])
+            except Exception as e:
+                if "404" in str(e) or "not found" in str(e).lower():
+                    self.logger.info("Floating IP already deleted or not found")
+                else:
+                    self.logger.error(f"❌ Failed to delete floating IP: {e}")
+                    failed_deletions.append(f"Floating IP ({fip['id']}): {str(e)}")
+
+        # Delete all discovered security groups with retry
+        for sg in security_groups_to_delete:
+            try:
+                self.logger.info(f"🗑️ Deleting security group: {sg['name']} ({sg['id']})")
+                max_retries = 3
+                retry_count = 0
+                success = False
+
+                while retry_count < max_retries and not success:
+                    try:
+                        self.vpc_client.delete_security_group(sg['id'])
+                        success = True
+                        break
+                    except Exception as e:
+                        if "404" in str(e) or "not found" in str(e).lower():
+                            self.logger.info("Security group already deleted or not found")
+                            success = True
+                            break
+                        elif "still associated" in str(e):
+                            retry_count += 1
+                            if retry_count < max_retries:
+                                self.logger.info(f"Security group still in use, retrying in 20 seconds... (attempt {retry_count}/{max_retries})")
+                                time.sleep(20)
+                            else:
+                                self.logger.warning(f"⚠️ Security group still in use after {max_retries} attempts.")
+                                failed_deletions.append(f"Security Group ({sg['id']}): Still in use after retries")
+                                success = True  # Continue with other deletions
+                                break
+                        else:
+                            raise
+            except Exception as e:
+                self.logger.error(f"❌ Failed to delete security group: {e}")
+                failed_deletions.append(f"Security Group ({sg['id']}): {str(e)}")
+
+        # Delete all discovered subnets
+        for subnet in subnets_to_delete:
+            try:
+                self.logger.info(f"🗑️ Deleting subnet: {subnet['name']} ({subnet['id']})")
+                self.vpc_client.delete_subnet(subnet['id'])
+            except Exception as e:
+                if "404" in str(e) or "not found" in str(e).lower():
+                    self.logger.info("Subnet already deleted or not found")
+                elif "still in use" in str(e).lower() or "cannot delete" in str(e).lower():
+                    self.logger.warning("⚠️ Subnet still has active network interfaces.")
+                    failed_deletions.append(f"Subnet ({subnet['id']}): Still in use")
+                else:
+                    self.logger.error(f"❌ Failed to delete subnet: {e}")
+                    failed_deletions.append(f"Subnet ({subnet['id']}): {str(e)}")
+
+        # Delete all discovered VPCs with retry
+        for vpc in vpcs_to_delete:
+            try:
+                self.logger.info(f"🗑️ Deleting VPC: {vpc['name']} ({vpc['id']})")
+                max_retries = 3
+                retry_count = 0
+                success = False
+
+                while retry_count < max_retries and not success:
+                    try:
+                        self.vpc_client.delete_vpc(vpc['id'])
+                        success = True
+                        break
+                    except Exception as e:
+                        if "404" in str(e) or "not found" in str(e).lower():
+                            self.logger.info("VPC already deleted or not found")
+                            success = True
+                            break
+                        elif ("still contains" in str(e).lower() or "cannot delete" in str(e).lower() or "in use" in str(e).lower()):
+                            retry_count += 1
+                            if retry_count < max_retries:
+                                self.logger.info(f"VPC still contains resources, retrying in 15 seconds... (attempt {retry_count}/{max_retries})")
+                                time.sleep(15)
+                            else:
+                                self.logger.warning(f"⚠️ VPC still contains resources after {max_retries} attempts.")
+                                failed_deletions.append(f"VPC ({vpc['id']}): Still contains resources after retries")
+                                success = True  # Continue
+                                break
+                        else:
+                            raise
+            except Exception as e:
+                self.logger.error(f"❌ Failed to delete VPC: {e}")
+                failed_deletions.append(f"VPC ({vpc['id']}): {str(e)}")
+
+        # Remove state file
+        try:
+            if os.path.exists(self.state_file):
+                os.remove(self.state_file)
+                self.logger.info("State file removed")
+            self.state = None
+        except Exception as e:
+            self.logger.error(f"❌ Failed to remove state file: {e}")
+            failed_deletions.append(f"State file: {str(e)}")
+
+        # Report results
+        if failed_deletions:
+            self.logger.warning(f"⚠️ {len(failed_deletions)} resource(s) could not be deleted:")
+            for failure in failed_deletions:
+                self.logger.warning(f"  - {failure}")
+            self.logger.info("These resources may need manual cleanup in IBM Cloud console.")
+        else:
+            self.logger.info("✅ All resources successfully deleted")
+
+        self._log_operation_end("complete resource destruction", destroy_all_start)
+        return len(failed_deletions) == 0
+
+
+def main():
+    """Main CLI interface"""
+    parser = argparse.ArgumentParser(description='IBM Cloud Linux GPU VM Manager')
+    parser.add_argument('action', choices=[
+        'create', 'destroy-vm', 'recreate', 'info', 'destroy-all', 'check'
+    ], help='Action to perform: create (new VM), destroy-vm (keep volume), recreate (from volume), info (show status), destroy-all (delete everything), check (verify availability)')
+
+    # Configuration options
+    parser.add_argument('--project-name', help='Project name for resource naming')
+    parser.add_argument('--region', help='IBM Cloud region')
+    parser.add_argument('--zone', help='IBM Cloud zone')
+    parser.add_argument('--instance-profile', help='Instance profile (for GPU support)')
+    parser.add_argument('--vm-username', help='VM username')
+    parser.add_argument('--vm-password', help='VM password')
+    parser.add_argument('--packages', nargs='+', help='Additional packages to install')
+    parser.add_argument('--yes', '-y', action='store_true',
+                       help='Automatically answer yes to all prompts')
+
+    args = parser.parse_args()
+
+    # Create VM configuration
+    config = VMConfig(
+        project_name=args.project_name,
+        region=args.region,
+        zone=args.zone,
+        instance_profile=args.instance_profile,
+        vm_username=args.vm_username,
+        vm_password=args.vm_password,
+        packages=args.packages
+    )
+
+    # Initialize manager
+    manager = IBMCloudVMManager(config)
+
+    try:
+        if args.action == 'create':
+            print("Creating Linux GPU VM with L4 and persistent volume...")
+            state = manager.create_vm()
+            print(f"✅ VM created successfully!")
+            print(f"VM Name: {state.vm_name}")
+            print(f"Instance ID: {state.instance_id}")
+            print(f"Volume ID: {state.volume_id}")
+
+            # Get VM info to display connection details
+            info = manager.get_vm_info()
+            if 'public_ip' in info:
+                print(f"Public IP: {info['public_ip']}")
+                print(f"SSH: ssh {manager.config.vm_username}@{info['public_ip']}")
+                private_key = f"{manager.config.project_name}-ssh-key"
+                if os.path.exists(private_key):
+                    print(f"SSH (key): ssh -i {private_key} {manager.config.vm_username}@{info['public_ip']}")
+
+        elif args.action == 'destroy-vm':
+            print("Destroying VM while preserving volume...")
+            success = manager.destroy_vm_keep_disk()
+            if success:
+                print("✅ VM destroyed, volume preserved")
+            else:
+                print("❌ Failed to destroy VM")
+
+        elif args.action == 'recreate':
+            print("Recreating VM with existing volume...")
+            state = manager.recreate_vm_with_volume()
+            print("✅ VM recreated successfully!")
+
+            # Get connection details
+            info = manager.get_vm_info()
+            if 'public_ip' in info:
+                print(f"Public IP: {info['public_ip']}")
+                print(f"SSH: ssh {manager.config.vm_username}@{info['public_ip']}")
+
+        elif args.action == 'info':
+            info = manager.get_vm_info()
+            print("Current VM Status:")
+            for key, value in info.items():
+                print(f"  {key}: {value}")
+
+        elif args.action == 'check':
+            print("Checking resource availability...")
+            available = manager.check_resource_availability()
+            if available:
+                print("✅ All requested resources appear to be available!")
+                print("💡 This doesn't guarantee creation will succeed, but basic requirements are met.")
+            else:
+                print("❌ Some resources may not be available. Check the logs above for details.")
+
+        elif args.action == 'destroy-all':
+            print("⚠️ WARNING: This will destroy ALL resources including volumes!")
+
+            if args.yes:
+                confirm = True
+            else:
+                try:
+                    response = input("Are you sure? [Y/n]: ").strip()
+                    confirm = response.lower() in ['', 'y', 'yes']
+                except KeyboardInterrupt:
+                    print("\n❌ Operation cancelled by user")
+                    return
+
+            if confirm:
+                success = manager.destroy_all_resources()
+                if success:
+                    print("✅ All resources destroyed")
+                else:
+                    print("❌ Failed to destroy all resources")
+            else:
+                print("Operation cancelled")
+
+    except Exception as e:
+        print(f"❌ Error: {e}")
+        return 1
+
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

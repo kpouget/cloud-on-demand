@@ -1,0 +1,59 @@
+# IBM Cloud Linux GPU VM Configuration
+
+# Project identification
+project_name: "kpouget-gpu-vm"
+
+# IBM Cloud region and zone
+region: "eu-gb"
+zone: "eu-gb-1"
+
+# Instance profile - trying standard profile first to avoid GPU kernel issues
+# GPU profiles: gx3-16x80x1l4, gx3-32x160x2l4, gx3-64x320x4l4
+# Standard profiles: bx2-2x8, cx2-2x4, mx2-2x16
+instance_profile: "bx2-2x8"
+
+# Operating system image
+image_name: "ibm-centos-stream-10-amd64-5"
+
+# GPU support required
+gpu_required: true
+
+# Packages to install on VM creation
+packages:
+  # System utilities
+  - git
+  - curl
+  - wget
+  - htop
+  - tmux
+  - vim
+  - tree
+  - unzip
+
+  # Development tools
+  - gcc
+  - gcc-c++
+  - make
+  - cmake
+  - python3
+  - python3-pip
+  - python3-devel
+  - nodejs
+  - npm
+
+  # NVIDIA drivers and CUDA
+  - nvidia-driver
+  - nvidia-utils
+  - nvidia-settings
+  - cuda
+  - cuda-toolkit
+
+  # Container tools
+  - podman
+  - buildah
+
+# Resource tags
+tags:
+  project: "psap"
+  user: "kpouget"
+  purpose: "gpu-computing"
