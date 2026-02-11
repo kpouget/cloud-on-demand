@@ -1,0 +1,10 @@
+# Python requirements for OpenShift Cluster Management
+#
+# Install with: pip install -r requirements.txt
+
+# YAML processing (replaces yq commands)
+PyYAML>=6.0
+
+# For potential future enhancements
+# requests>=2.25.0  # For HTTP operations if needed
+# click>=8.0        # Alternative CLI framework if desired
