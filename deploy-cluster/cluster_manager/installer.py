@@ -207,11 +207,8 @@ class OpenShiftInstaller:
         # Backup existing install config if it exists
         if self.config.install_config_path.exists():
             backup_path = self.config.install_config_path.with_suffix(".yaml.back")
-            if backup_path.exists():
-                # Restore from backup first
-                shutil.copy2(backup_path, self.config.install_config_path)
-            else:
-                # Create backup
+            if not backup_path.exists():
+                # Create backup only if it doesn't exist
                 shutil.copy2(self.config.install_config_path, backup_path)
 
         self.config.ensure_cluster_directory()
