@@ -388,6 +388,46 @@ class IBMCloudVMManager:
             self.logger.error(f"❌ Cloud-config validation failed: {e}")
             return False
 
+    def _wait_for_ssh_port(self, ip_address: str, port: int = 22, timeout: int = 300):
+        """Wait for SSH port to become available on the VM"""
+        import socket
+
+        ssh_start = self._log_operation_start(f"SSH port availability check for {ip_address}:{port}")
+
+        start_time = time.time()
+        max_attempts = timeout // 10  # Check every 10 seconds
+
+        for attempt in range(max_attempts):
+            try:
+                # Test if SSH port is open
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(5)  # 5 second timeout for connection attempt
+                result = sock.connect_ex((ip_address, port))
+                sock.close()
+
+                if result == 0:
+                    elapsed = time.time() - start_time
+                    self.logger.info(f"✅ SSH port {port} is available on {ip_address}")
+                    self._log_operation_end(f"SSH port availability check", ssh_start)
+                    return True
+
+            except Exception as e:
+                self.logger.debug(f"SSH connection attempt {attempt + 1} failed: {e}")
+
+            # Log progress every 30 seconds
+            if attempt > 0 and attempt % 3 == 0:
+                elapsed = time.time() - start_time
+                self.logger.info(f"⏳ Still waiting for SSH port (attempt {attempt + 1}/{max_attempts}, elapsed: {self._format_duration(elapsed)})")
+
+            time.sleep(10)
+
+        # Timeout reached
+        elapsed = time.time() - start_time
+        self.logger.warning(f"⚠️ SSH port {port} not available after {self._format_duration(elapsed)}")
+        self.logger.warning(f"VM may still be booting or cloud-init may be running")
+        self.logger.info(f"You can try connecting manually: ssh {self.config.vm_username}@{ip_address}")
+        return False
+
     def check_resource_availability(self) -> bool:
         """Check if requested resources are available without creating them"""
         self.logger.info("🔍 Checking resource availability...")
@@ -1000,6 +1040,9 @@ class IBMCloudVMManager:
         # Save IP to file
         self._save_ip_to_file(public_ip)
 
+        # Wait for SSH port to become available
+        self._wait_for_ssh_port(public_ip)
+
         # Summary
         self.logger.info("✅ VM and all resources created successfully!")
         self.logger.info(f"📁 Resource Group: {resource_group_id}")
@@ -1158,6 +1201,15 @@ class IBMCloudVMManager:
         except Exception as e:
             self.logger.error(f"❌ Failed to attach floating IP to recreated VM: {e}")
             self.logger.warning("You may need to manually attach the floating IP in the console")
+
+        # Get floating IP address and wait for SSH
+        if self.state.floating_ip_id:
+            try:
+                fip_info = self.vpc_client.get_floating_ip(self.state.floating_ip_id).get_result()
+                public_ip = fip_info['address']
+                self._wait_for_ssh_port(public_ip)
+            except Exception as e:
+                self.logger.warning(f"Could not check SSH connectivity: {e}")
 
         # Update state
         self._update_state(instance_id=instance_id, vm_exists=True)
