@@ -10,13 +10,13 @@ zone: "eu-gb-1"
 # Instance profile - trying standard profile first to avoid GPU kernel issues
 # GPU profiles: gx3-16x80x1l4, gx3-32x160x2l4, gx3-64x320x4l4
 # Standard profiles: bx2-2x8, cx2-2x4, mx2-2x16
-instance_profile: "bx2-2x8"
+
+instance_profile: "gx3-16x80x1l4"
+# GPU support required
+gpu_required: true
 
 # Operating system image
 image_name: "ibm-centos-stream-10-amd64-5"
-
-# GPU support required
-gpu_required: true
 
 # Packages to install on VM creation
 packages:

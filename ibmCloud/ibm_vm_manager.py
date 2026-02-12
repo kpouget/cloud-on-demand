@@ -165,62 +165,25 @@ class VMConfig:
 
     def _generate_user_data_script(self):
         """Generate cloud-init user data script for VM setup"""
-        packages_str = ' '.join(self.packages) if self.packages else ''
+        ssh_key_line = f"      - {self.ssh_public_key}" if self.ssh_public_key else ""
 
-        ssh_key_section = ""
-        if self.ssh_public_key:
-            ssh_key_section = f"""    ssh_authorized_keys:
-      - {self.ssh_public_key}"""
-        else:
-            ssh_key_section = ""
-
-        # CentOS cloud-init with complete configuration
         self.user_data_script = f"""#cloud-config
-
-# Enable password authentication for CentOS
-ssh_pwauth: true
-disable_root: false
-
-# Set passwords for default CentOS user and root
-chpasswd:
-  list: |
-    centos:{self.vm_password}
-    root:{self.vm_password}
-  expire: false
-
-# Create our custom user
+# Create the user and inject the SSH key for reliable access
 users:
   - name: {self.vm_username}
-    groups: [wheel]
+    groups: [wheel, sudo]
     shell: /bin/bash
-    sudo: ['ALL=(ALL) NOPASSWD:ALL']
-    plain_text_passwd: {self.vm_password}
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+{ssh_key_line}
 
-# Simple test server and SSH configuration
+# Disable password authentication for security
+ssh_pwauth: false
+
+# Simple diagnostic command to verify cloud-init execution
 runcmd:
-  - 'echo "=== CENTOS CLOUD-INIT START $(date) ===" > /tmp/centos-debug'
-  - 'echo "Starting test HTTP server..." >> /tmp/centos-debug'
-  - 'mkdir -p /tmp/webserver'
-  - 'echo "CLOUD-INIT WORKING on $(date)" > /tmp/webserver/index.html'
-  - 'cd /tmp/webserver && python3 -m http.server 8888 &'
-  - 'echo "HTTP server started on port 8888" >> /tmp/centos-debug'
-  - 'echo "Configuring SSH for password auth..." >> /tmp/centos-debug'
-  - "sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config"
-  - "sed -i 's/#PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config"
-  - 'grep -q "PasswordAuthentication yes" /etc/ssh/sshd_config || echo "PasswordAuthentication yes" >> /etc/ssh/sshd_config'
-  - 'systemctl restart sshd'
-  - 'echo "SSH restarted" >> /tmp/centos-debug'
-  - 'echo "SSH config check:" >> /tmp/centos-debug'
-  - 'sshd -T | grep -i passwordauth >> /tmp/centos-debug 2>&1'
-  - 'echo "Users created:" >> /tmp/centos-debug'
-  - 'getent passwd centos >> /tmp/centos-debug 2>&1'
-  - 'getent passwd {self.vm_username} >> /tmp/centos-debug 2>&1'
-  - 'getent passwd root >> /tmp/centos-debug 2>&1'
-  - 'echo "=== CENTOS SETUP COMPLETE $(date) ===" >> /tmp/centos-debug'
-
-packages: []
-
-final_message: "CentOS VM ready with password authentication!"
+  - echo "Cloud-init execution successful." > /home/{self.vm_username}/cloud_init_test.txt
+  - chown {self.vm_username}:{self.vm_username} /home/{self.vm_username}/cloud_init_test.txt
 """
 
 
@@ -409,6 +372,21 @@ class IBMCloudVMManager:
 
         self.logger.info("✅ Configuration validation passed")
         return True
+
+    def _validate_cloud_config(self):
+        """Validate cloud-config YAML syntax before sending to IBM Cloud"""
+        try:
+            # Parse as YAML to check for syntax errors
+            yaml.safe_load(self.config.user_data_script)
+            self.logger.info("✅ Cloud-config YAML validation passed")
+            return True
+        except yaml.YAMLError as e:
+            self.logger.error(f"❌ Cloud-config YAML syntax error: {e}")
+            self.logger.error(f"Invalid YAML content:\n{self.config.user_data_script}")
+            return False
+        except Exception as e:
+            self.logger.error(f"❌ Cloud-config validation failed: {e}")
+            return False
 
     def check_resource_availability(self) -> bool:
         """Check if requested resources are available without creating them"""
@@ -770,6 +748,10 @@ class IBMCloudVMManager:
         if not self.validate_configuration():
             raise ValueError("Configuration validation failed - aborting VM creation")
 
+        # Validate cloud-config YAML syntax
+        if not self._validate_cloud_config():
+            raise ValueError("Cloud-config YAML validation failed - aborting VM creation")
+
         # Check resource availability
         if not self.check_resource_availability():
             raise ValueError("Resource availability check failed - aborting VM creation")
@@ -863,6 +845,11 @@ class IBMCloudVMManager:
         # Create VM instance
         vm_start = self._log_operation_start(f"VM '{names['vm_name']}' provisioning")
 
+        # Create primary network interface (security group attached separately)
+        primary_network_interface = {
+            'subnet': {'id': subnet_id}
+        }
+
         if existing_volume:
             self.logger.info(f"Using existing boot volume: {existing_volume['name']}")
             volume_id = existing_volume['id']
@@ -874,15 +861,10 @@ class IBMCloudVMManager:
                 'resource_group': {'id': resource_group_id},
                 'boot_volume_attachment': {
                     'volume': {'id': volume_id},
-                    'delete_volume_on_instance_delete': False  # Preserve volume
+                    'delete_volume_on_instance_delete': False
                 },
-                'primary_network_interface': {
-                    'subnet': {'id': subnet_id},
-                    'security_groups': [{'id': security_group_id}],
-                    'allow_ip_spoofing': False
-                },
-                'user_data': base64.b64encode(self.config.user_data_script.encode()).decode(),
-                'keys': []
+                'primary_network_interface': primary_network_interface,
+                'user_data': self.config.user_data_script
             }
         else:
             self.logger.info("Creating new boot volume with instance...")
@@ -892,7 +874,7 @@ class IBMCloudVMManager:
                 'zone': {'name': self.config.zone},
                 'vpc': {'id': vpc_id},
                 'resource_group': {'id': resource_group_id},
-                'image': {'id': linux_image['id']},  # Image specified at instance level
+                'image': {'id': linux_image['id']},
                 'boot_volume_attachment': {
                     'volume': {
                         'name': names['volume_name'],
@@ -900,65 +882,27 @@ class IBMCloudVMManager:
                         'capacity': 100,
                         'resource_group': {'id': resource_group_id}
                     },
-                    'delete_volume_on_instance_delete': False  # Preserve volume
+                    'delete_volume_on_instance_delete': False
                 },
-                'primary_network_interface': {
-                    'subnet': {'id': subnet_id},
-                    'security_groups': [{'id': security_group_id}],
-                    'allow_ip_spoofing': False
-                },
-                'user_data': base64.b64encode(self.config.user_data_script.encode()).decode(),
-                'keys': []
+                'primary_network_interface': primary_network_interface,
+                'user_data': self.config.user_data_script
             }
 
-        # Add SSH key if available
-        if public_key:
-            # Create or find SSH key in IBM Cloud
-            key_name = f"{self.config.project_name}-key"
-            try:
-                keys = self.vpc_client.list_keys().get_result()
-                existing_key = next((k for k in keys['keys'] if k['name'] == key_name), None)
-
-                if not existing_key:
-                    key_params = {
-                        'name': key_name,
-                        'public_key': public_key,
-                        'resource_group': {'id': resource_group_id}
-                    }
-                    key_result = self.vpc_client.create_key(
-                        name=key_params['name'],
-                        public_key=key_params['public_key'],
-                        resource_group=key_params['resource_group']
-                    ).get_result()
-                    key_id = key_result['id']
-                else:
-                    key_id = existing_key['id']
-
-                instance_params['keys'] = [{'id': key_id}]
-
-            except Exception as e:
-                self.logger.warning(f"Failed to create SSH key: {e}")
-
+        # The SSH key is now handled by cloud-init, so we don't need the 'keys' parameter.
         # Create the instance
         self.logger.info("🖥️ Submitting VM creation request...")
-        self.logger.info(f"🔍 User data length: {len(instance_params.get('user_data', ''))}")
-        self.logger.info(f"🔍 User data first 100 chars: {instance_params.get('user_data', '')[:100]}")
+        self.logger.info(f"Full instance params (excluding user_data): {{key: val for key, val in instance_params.items() if key != 'user_data'}}")
 
         try:
             instance_result = self.vpc_client.create_instance(instance_prototype=instance_params).get_result()
+            instance_id = instance_result['id']
         except Exception as e:
-            self.logger.error(f"Instance creation failed: {e}")
-            # Try without user_data to see if that's the issue
-            self.logger.info("Retrying without user_data...")
-            instance_params_no_userdata = instance_params.copy()
-            if 'user_data' in instance_params_no_userdata:
-                del instance_params_no_userdata['user_data']
-            instance_result = self.vpc_client.create_instance(instance_prototype=instance_params_no_userdata).get_result()
-            self.logger.warning("Instance created without user_data - cloud-init will not run!")
-        instance_id = instance_result['id']
+            self.logger.error(f"❌ Instance creation failed: {e}")
+            self.logger.error(f"💡 Check the parameters sent to the API, especially user_data and networking settings.")
+            raise
 
         self.logger.info("⏳ Waiting for VM to be running...")
-        max_wait_time = 600  # 10 minutes maximum
+        max_wait_time = 600
         wait_time = 0
         while wait_time < max_wait_time:
             instance_status = self.vpc_client.get_instance(instance_id).get_result()
@@ -986,13 +930,34 @@ class IBMCloudVMManager:
         if wait_time >= max_wait_time:
             raise ValueError(f"VM creation timeout after {max_wait_time} seconds. Current status: {status}")
 
+        # Attach security group using target binding (correct SDK method)
+        self.logger.info("🔗 Attaching security group to VM's network interface...")
+        try:
+            instance_details = self.vpc_client.get_instance(instance_id).get_result()
+            primary_ni_id = instance_details['primary_network_interface']['id']
+
+            # Use the correct SDK method for security group attachment
+            self.vpc_client.create_security_group_target_binding(
+                security_group_id=security_group_id,
+                id=primary_ni_id
+            )
+            self.logger.info("✅ Security group attached successfully")
+        except Exception as e:
+            self.logger.error(f"❌ Failed to attach security group: {e}")
+            self.logger.error("🗑️ Deleting VM due to networking failure...")
+            try:
+                self.vpc_client.delete_instance(instance_id)
+            except:
+                pass
+            raise ValueError(f"VM creation failed: could not attach security group. {e}")
+
         # Attach floating IP to the VM's network interface
         self.logger.info("🔗 Attaching floating IP to VM...")
         try:
             instance_details = self.vpc_client.get_instance(instance_id).get_result()
             primary_ni_id = instance_details['primary_network_interface']['id']
 
-            # Attach the floating IP
+            # Attach the floating IP - use correct method name from working debug script
             self.vpc_client.add_instance_network_interface_floating_ip(
                 instance_id,
                 primary_ni_id,
@@ -1002,7 +967,12 @@ class IBMCloudVMManager:
 
         except Exception as e:
             self.logger.error(f"❌ Failed to attach floating IP: {e}")
-            self.logger.warning("You may need to manually attach the floating IP in the console")
+            self.logger.error("🗑️ Deleting VM due to networking failure...")
+            try:
+                self.vpc_client.delete_instance(instance_id)
+            except:
+                pass
+            raise ValueError(f"VM creation failed: could not attach floating IP. {e}")
 
         # Get the volume ID (either existing or newly created)
         if not existing_volume:
@@ -1013,20 +983,6 @@ class IBMCloudVMManager:
         else:
             self.logger.info(f"Using existing boot volume: {volume_id}")
 
-        # Verify security group attachment
-        self.logger.info("🔍 Verifying security group attachment...")
-        try:
-            instance_details = self.vpc_client.get_instance(instance_id).get_result()
-            primary_ni = instance_details['primary_network_interface']
-            attached_sgs = [sg['id'] for sg in primary_ni.get('security_groups', [])]
-
-            if security_group_id in attached_sgs:
-                self.logger.info(f"✅ Correct security group attached: {security_group_id}")
-            else:
-                self.logger.error(f"❌ Wrong security groups attached: {attached_sgs}")
-                self.logger.error(f"Expected security group: {security_group_id}")
-        except Exception as e:
-            self.logger.warning(f"Could not verify security group attachment: {e}")
 
         self._log_operation_end(f"VM '{names['vm_name']}' provisioning", vm_start)
 
@@ -1191,7 +1147,7 @@ class IBMCloudVMManager:
             instance_details = self.vpc_client.get_instance(instance_id).get_result()
             primary_ni_id = instance_details['primary_network_interface']['id']
 
-            # Attach the floating IP
+            # Attach the floating IP - use correct method name from working debug script
             self.vpc_client.add_instance_network_interface_floating_ip(
                 instance_id,
                 primary_ni_id,
