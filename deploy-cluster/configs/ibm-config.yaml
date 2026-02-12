@@ -1,0 +1,28 @@
+# IBM Cloud Platform Configuration
+# Contains IBM-specific constants
+
+platform:
+  name: "ibmcloud"
+  base_domain: "ibm.rhperfscale.org"
+
+  # Default machine types
+  default_control_plane_type: "bx3d-4x40"
+  default_compute_type: "bx3d-4x40"
+
+  # IBM Cloud requirements
+  credentials_mode: "Manual"
+  publish: "External"
+
+  # Default single-node setup for IBM
+  default_control_plane_replicas: 1
+  default_compute_replicas: 1
+
+# IBM-specific tools and requirements
+tools:
+  required_commands:
+    - "oc"
+    - "ccoctl"
+    - "yq"
+
+  environment_variables:
+    - "IC_API_KEY"  # Required IBM Cloud API key

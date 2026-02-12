@@ -2,3 +2,24 @@
 /utils/installers/
 /utils/config.mk
 /clusters/
+
+# Secrets - NEVER commit these files
+secrets/pull-secret.json
+secrets/ssh-key.pub
+secrets/*.json
+secrets/*.pub
+secrets/*.key
+secrets/*.pem
+
+# Logs
+*.log
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Backup files
+*.back
+*.backup
+*.bak

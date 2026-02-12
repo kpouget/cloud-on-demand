@@ -1,0 +1,29 @@
+# OpenShift Configuration
+# Contains OpenShift-specific constants and defaults
+
+installer:
+  default_version: "4.21.0"
+  url_template: "https://mirror.openshift.com/pub/openshift-v4/clients/ocp/{version}/openshift-install-linux-{version}.tar.gz"
+  log_level: "debug"
+
+networking:
+  # Default OpenShift networking
+  cluster_cidr: "10.128.0.0/14"
+  host_prefix: 23
+  machine_cidr: "10.0.0.0/16"
+  service_cidr: "172.30.0.0/16"
+  network_type: "OVNKubernetes"
+
+cluster:
+  # Standard cluster settings
+  architecture: "amd64"
+  hyperthreading: "Enabled"
+
+files:
+  # Template files
+  install_config_template: "utils/install-config.yaml"
+
+  # Placeholder patterns
+  cluster_name_placeholder: "CLUSTER_NAME"
+  pull_secret_placeholder: "PULL_SECRET_PLACEHOLDER"
+  ssh_key_placeholder: "SSH_KEY_PLACEHOLDER"
