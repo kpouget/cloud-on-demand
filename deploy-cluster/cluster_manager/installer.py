@@ -132,14 +132,21 @@ class OpenShiftInstaller:
                 f"4. Move it to '{self.config.base_install_config}'"
             )
 
-        # Copy base config to cluster directory and replace placeholder
+        # Copy base config to cluster directory and replace all placeholders
         self.logger.info(f"Copying base install config to {self.config.install_config_path}")
-        self.yaml_manager.copy_and_replace_placeholder(
-            self.config.base_install_config,
-            self.config.install_config_path,
-            "CLUSTER_NAME",
-            f"{self.config.cluster_name} # OCP_VERSION {self.config.ocp_version}"
-        )
+
+        # Read template content
+        with open(self.config.base_install_config, 'r') as f:
+            content = f.read()
+
+        # Replace all placeholders including secrets
+        content = content.replace("CLUSTER_NAME", f"{self.config.cluster_name} # OCP_VERSION {self.config.ocp_version}")
+        content = content.replace("PULL_SECRET_PLACEHOLDER", self.config.get_pull_secret())
+        content = content.replace("SSH_KEY_PLACEHOLDER", self.config.get_ssh_key())
+
+        # Write final config with secrets
+        with open(self.config.install_config_path, 'w') as f:
+            f.write(content)
 
     def create_new_install_config(self) -> None:
         """
@@ -170,7 +177,7 @@ class OpenShiftInstaller:
 
     def show_config_diff(self) -> None:
         """
-        Show diff between base config and cluster config.
+        Show diff between base config and cluster config with censored secrets.
 
         Equivalent to the 'diff' target.
         """
@@ -184,14 +191,49 @@ class OpenShiftInstaller:
             except ShellExecutionError:
                 self.logger.warning("Diff tool failed, continuing...")
 
-        # Display current config
+        # Display current config with censored secrets
         if self.config.install_config_path.exists():
             with open(self.config.install_config_path, 'r') as f:
-                print(f.read())
+                content = f.read()
+
+            # Censor sensitive values for display
+            censored_content = self._censor_secrets(content)
+            print(censored_content)
 
         # Confirm with user
         if not self.shell.confirm_action("Validate the cluster config?"):
             raise OpenShiftInstallerError("Configuration validation cancelled by user")
+
+    def _censor_secrets(self, content: str) -> str:
+        """
+        Censor pullSecret and sshKey values in the configuration for display.
+
+        Args:
+            content: The configuration content to censor
+
+        Returns:
+            Content with secrets censored
+        """
+        import yaml
+
+        try:
+            # Parse YAML content
+            config_data = yaml.safe_load(content)
+
+            # Censor sensitive fields
+            if isinstance(config_data, dict):
+                if 'pullSecret' in config_data:
+                    config_data['pullSecret'] = '***CENSORED***'
+                if 'sshKey' in config_data:
+                    config_data['sshKey'] = '***CENSORED***'
+
+            # Convert back to YAML string
+            return yaml.dump(config_data, default_flow_style=False, sort_keys=False)
+
+        except yaml.YAMLError:
+            # If YAML parsing fails, fall back to original content
+            self.logger.warning("Failed to parse YAML for censoring, showing original content")
+            return content
 
     def create_manifests(self) -> None:
         """

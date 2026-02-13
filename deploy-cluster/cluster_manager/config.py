@@ -7,6 +7,7 @@ that were previously managed by config.mk and utils/config.mk.
 
 import os
 import getpass
+import yaml
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -21,15 +22,15 @@ class ClusterConfig:
     Replaces the configuration variables from config.mk and utils/config.mk.
     """
 
-    # Core cluster settings
+    # Core cluster settings (no hardcoded defaults)
     cluster_name: Optional[str] = None
     cluster_path: Optional[Path] = None
-    ocp_version: str = "4.21.0"
+    ocp_version: Optional[str] = None
 
-    # IBM-specific settings
-    ibm_region: str = "ca-tor"
-    control_plane_machine_type: str = "bx3d-4x20"
-    compute_plane_machine_type: str = "bx3d-4x20"
+    # IBM-specific settings (no hardcoded defaults)
+    ibm_region: Optional[str] = None
+    control_plane_machine_type: Optional[str] = None
+    compute_plane_machine_type: Optional[str] = None
 
     # Base paths
     base_dir: Path = field(default_factory=lambda: Path.cwd())
@@ -38,21 +39,130 @@ class ClusterConfig:
     # Configuration files
     base_install_config: Optional[Path] = None
 
-    # Tools
+    # Tools (no hardcoded defaults)
     diff_tool: Optional[str] = None
     metadata_json_dest: Optional[Path] = None
 
-    # URLs and paths
-    openshift_installer_url_template: str = "https://mirror.openshift.com/pub/openshift-v4/clients/ocp/{version}/openshift-install-linux-{version}.tar.gz"
+    # URLs and paths (no hardcoded defaults)
+    openshift_installer_url_template: Optional[str] = None
+
+    # Configuration storage
+    _config_data: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
-        """Initialize derived paths and validate configuration."""
+        """Initialize configuration by loading YAML files sequentially."""
+        self._load_configurations()
+        self._apply_config_values()
         self._setup_default_values()
         self._setup_paths()
         self._validate_configuration()
 
+    def _load_configurations(self):
+        """Load configuration files sequentially, each overriding the previous."""
+        configs_dir = self.base_dir / "configs"
+
+        # Start with empty config
+        config = {}
+
+        # 1. Load OpenShift config as base
+        openshift_config_path = configs_dir / "openshift-config.yaml"
+        if openshift_config_path.exists():
+            with open(openshift_config_path, 'r') as f:
+                openshift_data = yaml.safe_load(f) or {}
+                config.update(openshift_data)
+
+        # 2. Load IBM config, override OpenShift config
+        ibm_config_path = configs_dir / "ibm-config.yaml"
+        if ibm_config_path.exists():
+            with open(ibm_config_path, 'r') as f:
+                ibm_data = yaml.safe_load(f) or {}
+                self._deep_update(config, ibm_data)
+
+        # 3. Load user config, override everything
+        user_config_path = configs_dir / "user-config.yaml"
+        if user_config_path.exists():
+            with open(user_config_path, 'r') as f:
+                user_data = yaml.safe_load(f) or {}
+                self._deep_update(config, user_data)
+
+        # Store the merged configuration
+        self._config_data = config
+
+    def _deep_update(self, base_dict: Dict, update_dict: Dict) -> Dict:
+        """Deep update a dictionary with another dictionary."""
+        for key, value in update_dict.items():
+            if isinstance(value, dict) and key in base_dict and isinstance(base_dict[key], dict):
+                self._deep_update(base_dict[key], value)
+            else:
+                base_dict[key] = value
+        return base_dict
+
+    def _apply_config_values(self):
+        """Apply loaded configuration values to dataclass fields."""
+        # Apply values from merged config to object fields
+        installer = self._config_data.get('installer')
+        if installer:
+            if not self.ocp_version and installer.get('default_version'):
+                self.ocp_version = installer['default_version']
+            if not self.openshift_installer_url_template and installer.get('url_template'):
+                self.openshift_installer_url_template = installer['url_template']
+
+        platform = self._config_data.get('platform')
+        if platform:
+            if not self.control_plane_machine_type and platform.get('default_control_plane_type'):
+                self.control_plane_machine_type = platform['default_control_plane_type']
+            if not self.compute_plane_machine_type and platform.get('default_compute_type'):
+                self.compute_plane_machine_type = platform['default_compute_type']
+
+            # Check for IBM-specific platform settings
+            ibm = platform.get('ibm')
+            if ibm:
+                if not self.ibm_region and ibm.get('default_region'):
+                    self.ibm_region = ibm['default_region']
+                if ibm.get('control_plane_machine_type'):
+                    self.control_plane_machine_type = ibm['control_plane_machine_type']
+                if ibm.get('compute_plane_machine_type'):
+                    self.compute_plane_machine_type = ibm['compute_plane_machine_type']
+
+        tools = self._config_data.get('tools')
+        if tools:
+            if not self.diff_tool and tools.get('diff_tool'):
+                self.diff_tool = tools['diff_tool']
+            if not self.metadata_json_dest and tools.get('metadata_json_dest'):
+                self.metadata_json_dest = Path(tools['metadata_json_dest'])
+
+    def get_pull_secret(self) -> str:
+        """Load pull secret from file specified in user config."""
+        files = self._config_data.get('files', {})
+        pull_secret_file = files.get('pull_secret_file')
+
+        if not pull_secret_file:
+            raise ValueError("pull_secret_file not specified in user configuration")
+
+        secret_path = self.base_dir / pull_secret_file
+        if not secret_path.exists():
+            raise FileNotFoundError(f"Pull secret file not found: {secret_path}")
+
+        with open(secret_path, 'r') as f:
+            return f.read().strip()
+
+    def get_ssh_key(self) -> str:
+        """Load SSH key from file specified in user config."""
+        files = self._config_data.get('files', {})
+        ssh_key_file = files.get('ssh_key_file')
+
+        if not ssh_key_file:
+            raise ValueError("ssh_key_file not specified in user configuration")
+
+        ssh_key_path = self.base_dir / ssh_key_file
+        if not ssh_key_path.exists():
+            raise FileNotFoundError(f"SSH key file not found: {ssh_key_path}")
+
+        with open(ssh_key_path, 'r') as f:
+            return f.read().strip()
+
     def _setup_default_values(self):
-        """Set up default values for optional fields."""
+        """Set up default values for optional fields after YAML loading."""
         if self.cluster_name is None:
             today = datetime.now().strftime('%Y%m%d')
             user = getpass.getuser()
