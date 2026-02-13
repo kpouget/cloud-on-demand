@@ -43,6 +43,31 @@ def setup_logging(verbose: bool = False) -> None:
         logging.getLogger('urllib3').setLevel(logging.WARNING)
 
 
+def validate_environment() -> None:
+    """Validate mandatory environment variables before any operations."""
+    missing_vars = []
+
+    # Check for mandatory IBM Cloud API key
+    if not os.getenv('IC_API_KEY'):
+        missing_vars.append('IC_API_KEY')
+
+    if missing_vars:
+        logging.error("Missing required environment variables:")
+        for var in missing_vars:
+            logging.error(f"  - {var}")
+
+        logging.error("\nRequired setup for IBM Cloud deployment:")
+        logging.error("  export IC_API_KEY='your-ibm-cloud-api-key'")
+        logging.error("\nTo get your IBM Cloud API key:")
+        logging.error("  1. Login to IBM Cloud Console")
+        logging.error("  2. Go to Manage > Access (IAM) > API keys")
+        logging.error("  3. Create an API key with appropriate permissions")
+
+        sys.exit(1)
+
+    logging.debug("Environment validation passed: IC_API_KEY is set")
+
+
 def create_cluster_manager(args) -> ClusterManager:
     """Create and configure cluster manager from command line arguments."""
     config_overrides = {}
@@ -93,11 +118,7 @@ def cmd_deploy(args) -> int:
     try:
         manager = create_cluster_manager(args)
 
-        # Validate prerequisites first
-        logging.info("Validating prerequisites...")
-        manager.validate_prerequisites()
-
-        # Deploy cluster
+        # Deploy cluster (prerequisites are validated globally)
         manager.deploy()
 
         logging.info("Deployment completed successfully!")
@@ -342,6 +363,9 @@ Configuration can be set via environment variables:
     if not args.command:
         parser.print_help()
         return 1
+
+    # Validate mandatory environment variables for all IBM Cloud operations
+    validate_environment()
 
     # Command mapping
     commands = {
