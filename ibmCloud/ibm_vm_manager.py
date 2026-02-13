@@ -428,6 +428,87 @@ class IBMCloudVMManager:
         self.logger.info(f"You can try connecting manually: ssh {self.config.vm_username}@{ip_address}")
         return False
 
+    def _verify_and_recover_vpc(self) -> str:
+        """Find VPC by name (primary lookup method)"""
+        names = self._get_resource_names()
+        self.logger.info(f"🔍 Looking for VPC: {names['vpc_name']}")
+        try:
+            vpcs = self.vpc_client.list_vpcs().get_result()
+            found_vpcs = [vpc for vpc in vpcs['vpcs'] if vpc['name'] == names['vpc_name']]
+            if found_vpcs:
+                vpc = found_vpcs[0]
+                self.logger.info(f"✅ Found VPC: {vpc['name']} - {vpc['id']}")
+                self._update_state(vpc_id=vpc['id'])
+                return vpc['id']
+            else:
+                available_vpcs = [f"{vpc['name']} ({vpc['id']})" for vpc in vpcs['vpcs'][:5]]
+                self.logger.error(f"Available VPCs: {available_vpcs}")
+                raise ValueError(f"VPC '{names['vpc_name']}' not found in region {self.config.region}")
+        except Exception as list_error:
+            raise ValueError(f"Cannot list VPCs: {list_error}")
+
+    def _verify_and_recover_subnet(self, vpc_id: str) -> str:
+        """Find subnet by name (primary lookup method)"""
+        names = self._get_resource_names()
+        self.logger.info(f"🔍 Looking for subnet: {names['subnet_name']} in VPC {vpc_id}")
+        try:
+            subnets = self.vpc_client.list_subnets().get_result()
+            found_subnets = [subnet for subnet in subnets['subnets']
+                           if subnet['name'] == names['subnet_name'] and subnet['vpc']['id'] == vpc_id]
+            if found_subnets:
+                subnet = found_subnets[0]
+                self.logger.info(f"✅ Found subnet: {subnet['name']} - {subnet['id']}")
+                self._update_state(subnet_id=subnet['id'])
+                return subnet['id']
+            else:
+                vpc_subnets = [f"{subnet['name']} ({subnet['id']})" for subnet in subnets['subnets']
+                             if subnet['vpc']['id'] == vpc_id]
+                self.logger.error(f"Subnets in VPC: {vpc_subnets}")
+                raise ValueError(f"Subnet '{names['subnet_name']}' not found in VPC {vpc_id}")
+        except Exception as list_error:
+            raise ValueError(f"Cannot list subnets: {list_error}")
+
+    def _verify_and_recover_security_group(self, vpc_id: str) -> str:
+        """Find security group by name (primary lookup method)"""
+        names = self._get_resource_names()
+        self.logger.info(f"🔍 Looking for security group: {names['security_group_name']} in VPC {vpc_id}")
+        try:
+            security_groups = self.vpc_client.list_security_groups().get_result()
+            found_sgs = [sg for sg in security_groups['security_groups']
+                       if sg['name'] == names['security_group_name'] and sg['vpc']['id'] == vpc_id]
+            if found_sgs:
+                sg = found_sgs[0]
+                self.logger.info(f"✅ Found security group: {sg['name']} - {sg['id']}")
+                self._update_state(security_group_id=sg['id'])
+                return sg['id']
+            else:
+                vpc_sgs = [f"{sg['name']} ({sg['id']})" for sg in security_groups['security_groups']
+                         if sg['vpc']['id'] == vpc_id]
+                self.logger.error(f"Security groups in VPC: {vpc_sgs}")
+                raise ValueError(f"Security group '{names['security_group_name']}' not found in VPC {vpc_id}")
+        except Exception as list_error:
+            raise ValueError(f"Cannot list security groups: {list_error}")
+
+    def _verify_and_recover_floating_ip(self) -> str:
+        """Find floating IP by name (primary lookup method)"""
+        names = self._get_resource_names()
+        self.logger.info(f"🔍 Looking for floating IP: {names['floating_ip_name']}")
+        try:
+            floating_ips = self.vpc_client.list_floating_ips().get_result()
+            found_fips = [fip for fip in floating_ips['floating_ips']
+                        if fip['name'] == names['floating_ip_name']]
+            if found_fips:
+                fip = found_fips[0]
+                self.logger.info(f"✅ Found floating IP: {fip['name']} - {fip['address']} ({fip['id']})")
+                self._update_state(floating_ip_id=fip['id'])
+                return fip['id']
+            else:
+                available_fips = [f"{fip['name']} - {fip['address']}" for fip in floating_ips['floating_ips'][:5]]
+                self.logger.error(f"Available floating IPs: {available_fips}")
+                raise ValueError(f"Floating IP '{names['floating_ip_name']}' not found in region {self.config.region}")
+        except Exception as list_error:
+            raise ValueError(f"Cannot list floating IPs: {list_error}")
+
     def check_resource_availability(self) -> bool:
         """Check if requested resources are available without creating them"""
         self.logger.info("🔍 Checking resource availability...")
@@ -1063,28 +1144,54 @@ class IBMCloudVMManager:
         return self.state
 
     def destroy_vm_keep_disk(self) -> bool:
-        """Destroy VM but keep the volume for later reuse"""
-        if not self.state or not self.state.vm_exists:
-            self.logger.warning("No VM exists to destroy")
-            return False
+        """Destroy VM but keep the volume for later reuse (works without state file)"""
+        names = self._get_resource_names()
+        vm_name = names['vm_name']
 
-        destroy_start = self._log_operation_start(f"VM '{self.state.vm_name}' destruction (preserving volume)")
+        destroy_start = self._log_operation_start(f"VM '{vm_name}' destruction (preserving volume)")
 
         try:
+            self.logger.info(f"🔍 Debug info:")
+            self.logger.info(f"   Region: {self.config.region}")
+            self.logger.info(f"   Zone: {self.config.zone}")
+            self.logger.info(f"   VPC Service URL: {self.vpc_client.service_url}")
+            self.logger.info(f"   Looking for VM: {vm_name}")
+
+            # Find instance by name (no state file required)
+            try:
+                instances = self.vpc_client.list_instances().get_result()
+                found_instances = [inst for inst in instances['instances']
+                                 if inst['name'] == vm_name]
+
+                if not found_instances:
+                    self.logger.info(f"❌ No instance found with name '{vm_name}' in region {self.config.region}")
+                    available_instances = [f"{inst['name']} ({inst['id']})" for inst in instances['instances'][:5]]
+                    self.logger.info(f"Available instances: {available_instances}")
+                    return False
+
+                instance = found_instances[0]
+                instance_id = instance['id']
+                self.logger.info(f"✅ Found instance: {instance['name']} - {instance_id} (Status: {instance['status']})")
+
+            except Exception as list_error:
+                self.logger.error(f"❌ Failed to list instances: {list_error}")
+                return False
+
             # Delete the instance
             self.logger.info("🗑️ Submitting VM deletion request...")
-            self.vpc_client.delete_instance(self.state.instance_id)
+            self.vpc_client.delete_instance(instance_id)
 
             # Wait for deletion to complete
             while True:
                 try:
-                    self.vpc_client.get_instance(self.state.instance_id)
+                    self.vpc_client.get_instance(instance_id)
                     time.sleep(10)
                 except Exception:
                     break  # Instance deleted
 
-            # Update state
-            self._update_state(vm_exists=False, instance_id='')
+            # Update state if it exists
+            if self.state:
+                self._update_state(vm_exists=False, instance_id='')
 
             self._log_operation_end(f"VM destruction (volume preserved)", destroy_start)
             return True
@@ -1094,45 +1201,79 @@ class IBMCloudVMManager:
             return False
 
     def recreate_vm_with_volume(self) -> VMState:
-        """Recreate VM using existing volume"""
-        if not self.state:
-            raise ValueError("No state found. Cannot recreate VM without existing volume state.")
+        """Recreate VM using existing volume (works without state file)"""
+        names = self._get_resource_names()
+        vm_name = names['vm_name']
 
-        if self.state.vm_exists:
-            self.logger.warning("VM already exists")
-            return self.state
-
-        if not self.state.volume_id:
-            raise ValueError("No volume ID found in state. Cannot recreate VM.")
+        # Check if VM already exists
+        try:
+            instances = self.vpc_client.list_instances().get_result()
+            existing_instances = [inst for inst in instances['instances'] if inst['name'] == vm_name]
+            if existing_instances:
+                instance = existing_instances[0]
+                self.logger.warning(f"VM already exists: {instance['name']} - {instance['id']} (Status: {instance['status']})")
+                if self.state:
+                    return self.state
+                else:
+                    # Create minimal state for return
+                    return VMState(
+                        vm_name=vm_name,
+                        resource_group="",
+                        vpc_id="",
+                        subnet_id="",
+                        security_group_id="",
+                        instance_id=instance['id'],
+                        volume_id="",
+                        floating_ip_id="",
+                        created_at="",
+                        vm_exists=True
+                    )
+        except Exception as e:
+            self.logger.warning(f"Could not check for existing VM: {e}")
 
         recreate_start = self._log_operation_start(f"VM recreation with existing volume")
 
-        names = self._get_resource_names()
-
-        # Verify volume exists
+        # Find volume by name (primary lookup method)
+        self.logger.info(f"🔍 Looking for volume: {names['volume_name']}")
         try:
-            volume = self.vpc_client.get_volume(self.state.volume_id).get_result()
-            self.logger.info(f"Using existing volume: {volume['id']}")
-        except Exception as e:
-            raise ValueError(f"Volume {self.state.volume_id} not found: {e}")
+            volumes = self.vpc_client.list_volumes().get_result()
+            found_volumes = [vol for vol in volumes['volumes']
+                           if vol['name'] == names['volume_name']]
+
+            if found_volumes:
+                volume = found_volumes[0]
+                self.logger.info(f"✅ Found volume: {volume['name']} - {volume['id']} (Status: {volume.get('status', 'unknown')})")
+                self._update_state(volume_id=volume['id'])
+            else:
+                available_volumes = [f"{vol['name']} ({vol['id']})" for vol in volumes['volumes'][:10]]
+                self.logger.error(f"Available volumes: {available_volumes}")
+                raise ValueError(f"Volume '{names['volume_name']}' not found in region {self.config.region}")
+        except Exception as list_error:
+            raise ValueError(f"Cannot list volumes: {list_error}")
 
         # Generate SSH keys
         private_key_path, public_key = self._generate_ssh_keys()
+
+        # Verify and auto-recover all networking resources
+        vpc_id = self._verify_and_recover_vpc()
+        subnet_id = self._verify_and_recover_subnet(vpc_id)
+        security_group_id = self._verify_and_recover_security_group(vpc_id)
+        floating_ip_id = self._verify_and_recover_floating_ip()
 
         # Create VM instance with existing volume
         instance_params = {
             'name': names['vm_name'],
             'profile': {'name': self.config.instance_profile},
             'zone': {'name': self.config.zone},
-            'vpc': {'id': self.state.vpc_id},
+            'vpc': {'id': vpc_id},
             'resource_group': {'id': self.state.resource_group},
             'boot_volume_attachment': {
                 'volume': {'id': self.state.volume_id},
                 'delete_volume_on_instance_delete': False
             },
             'primary_network_interface': {
-                'subnet': {'id': self.state.subnet_id},
-                'security_groups': [{'id': self.state.security_group_id}]
+                'subnet': {'id': subnet_id},
+                'security_groups': [{'id': security_group_id}]
             }
         }
 
@@ -1194,7 +1335,7 @@ class IBMCloudVMManager:
             self.vpc_client.add_instance_network_interface_floating_ip(
                 instance_id,
                 primary_ni_id,
-                self.state.floating_ip_id
+                floating_ip_id
             )
             self.logger.info(f"✅ Floating IP attached successfully to recreated VM")
 
@@ -1203,50 +1344,107 @@ class IBMCloudVMManager:
             self.logger.warning("You may need to manually attach the floating IP in the console")
 
         # Get floating IP address and wait for SSH
-        if self.state.floating_ip_id:
-            try:
-                fip_info = self.vpc_client.get_floating_ip(self.state.floating_ip_id).get_result()
-                public_ip = fip_info['address']
-                self._wait_for_ssh_port(public_ip)
-            except Exception as e:
-                self.logger.warning(f"Could not check SSH connectivity: {e}")
+        try:
+            fip_info = self.vpc_client.get_floating_ip(floating_ip_id).get_result()
+            public_ip = fip_info['address']
+            self._wait_for_ssh_port(public_ip)
+        except Exception as e:
+            self.logger.warning(f"Could not check SSH connectivity: {e}")
 
-        # Update state
-        self._update_state(instance_id=instance_id, vm_exists=True)
+        # Update all corrected IDs in state (or create new state if none exists)
+        if not self.state:
+            # Create new state
+            self.state = VMState(
+                vm_name=vm_name,
+                resource_group="",  # Could look this up too if needed
+                vpc_id=vpc_id,
+                subnet_id=subnet_id,
+                security_group_id=security_group_id,
+                instance_id=instance_id,
+                volume_id=volume['id'],
+                floating_ip_id=floating_ip_id,
+                created_at=datetime.now().isoformat(),
+                vm_exists=True
+            )
+            self._save_state(self.state)
+        else:
+            # Update existing state
+            self._update_state(
+                instance_id=instance_id,
+                vpc_id=vpc_id,
+                subnet_id=subnet_id,
+                security_group_id=security_group_id,
+                floating_ip_id=floating_ip_id,
+                vm_exists=True
+            )
 
         self._log_operation_end(f"VM recreation with existing volume", recreate_start)
         return self.state
 
     def get_vm_info(self) -> Dict:
-        """Get current VM information"""
-        if not self.state:
-            return {"status": "No VM state found"}
+        """Get current VM information (works without state file)"""
+        names = self._get_resource_names()
+        vm_name = names['vm_name']
 
         info = {
-            "vm_name": self.state.vm_name,
-            "resource_group": self.state.resource_group,
-            "vm_exists": self.state.vm_exists,
-            "volume_id": self.state.volume_id,
-            "created_at": self.state.created_at
+            "vm_name": vm_name,
+            "resource_group": "",
+            "vm_exists": False,
+            "volume_id": "",
+            "created_at": ""
         }
 
-        if self.state.vm_exists and self.state.instance_id:
-            try:
-                instance = self.vpc_client.get_instance(self.state.instance_id).get_result()
+        # Look for VM by name
+        try:
+            instances = self.vpc_client.list_instances().get_result()
+            found_instances = [inst for inst in instances['instances'] if inst['name'] == vm_name]
+
+            if found_instances:
+                instance = found_instances[0]
                 info.update({
+                    "vm_exists": True,
+                    "instance_id": instance['id'],
                     "profile": instance['profile']['name'],
                     "status": instance['status'],
                     "zone": instance['zone']['name']
                 })
 
-                # Get floating IP
-                if self.state.floating_ip_id:
-                    fip = self.vpc_client.get_floating_ip(self.state.floating_ip_id).get_result()
-                    info["public_ip"] = fip['address']
-                    self._save_ip_to_file(fip['address'])
+                # Look for floating IP by name
+                try:
+                    floating_ips = self.vpc_client.list_floating_ips().get_result()
+                    found_fips = [fip for fip in floating_ips['floating_ips']
+                                if fip['name'] == names['floating_ip_name']]
+                    if found_fips:
+                        fip = found_fips[0]
+                        info["public_ip"] = fip['address']
+                        self._save_ip_to_file(fip['address'])
+                except Exception as e:
+                    info["floating_ip_error"] = str(e)
 
-            except Exception as e:
-                info["error"] = str(e)
+                # Look for volume by name
+                try:
+                    volumes = self.vpc_client.list_volumes().get_result()
+                    found_volumes = [vol for vol in volumes['volumes']
+                                   if vol['name'] == names['volume_name']]
+                    if found_volumes:
+                        volume = found_volumes[0]
+                        info["volume_id"] = volume['id']
+                        info["volume_status"] = volume.get('status', 'unknown')
+                except Exception as e:
+                    info["volume_error"] = str(e)
+
+            else:
+                info["status"] = f"No VM found with name '{vm_name}'"
+
+        except Exception as e:
+            info["error"] = str(e)
+
+        # Include state file info if available
+        if self.state:
+            info["state_file"] = "present"
+            info["created_at"] = self.state.created_at
+        else:
+            info["state_file"] = "missing"
 
         return info
 
