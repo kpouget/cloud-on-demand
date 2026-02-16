@@ -140,9 +140,12 @@ class ClusterManager:
             # Fallback for providers without print_cluster_status
             self.config.print_status()
 
-    def deploy(self) -> None:
+    def deploy(self, skip_confirmations: bool = False) -> None:
         """
         Deploy a new cluster.
+
+        Args:
+            skip_confirmations: Skip all confirmation prompts
 
         Raises:
             ClusterManagerError: If deployment fails
@@ -151,7 +154,13 @@ class ClusterManager:
             self.logger.info(f"Deploying {self.provider_type.value} cluster: {self.config.cluster_name}")
 
             if hasattr(self.provider, 'deploy_ibm_cluster'):
-                self.provider.deploy_ibm_cluster()
+                # Pass skip_confirmations to IBM provider if it supports it
+                import inspect
+                sig = inspect.signature(self.provider.deploy_ibm_cluster)
+                if 'skip_confirmations' in sig.parameters:
+                    self.provider.deploy_ibm_cluster(skip_confirmations=skip_confirmations)
+                else:
+                    self.provider.deploy_ibm_cluster()
             else:
                 # Generic deployment workflow
                 self.installer.ensure_installer()
@@ -160,13 +169,13 @@ class ClusterManager:
                 if hasattr(self.provider, 'configure_settings'):
                     self.provider.configure_settings()
 
-                self.installer.show_config_diff()
+                self.installer.show_config_diff(skip_confirmations=skip_confirmations)
                 self.installer.create_manifests()
 
                 if hasattr(self.provider, 'create_manifests'):
                     self.provider.create_manifests()
 
-                self.installer.install_cluster()
+                self.installer.install_cluster(skip_confirmations=skip_confirmations)
 
             self.logger.info(f"Cluster {self.config.cluster_name} deployed successfully")
 

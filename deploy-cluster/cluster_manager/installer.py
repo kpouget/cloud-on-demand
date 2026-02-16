@@ -175,9 +175,12 @@ class OpenShiftInstaller:
         except ShellExecutionError as e:
             raise OpenShiftInstallerError(f"Failed to create install config: {e}")
 
-    def show_config_diff(self) -> None:
+    def show_config_diff(self, skip_confirmations: bool = False) -> None:
         """
         Show diff between base config and cluster config with censored secrets.
+
+        Args:
+            skip_confirmations: Skip confirmation prompts
 
         Equivalent to the 'diff' target.
         """
@@ -200,8 +203,8 @@ class OpenShiftInstaller:
             censored_content = self._censor_secrets(content)
             print(censored_content)
 
-        # Confirm with user
-        if not self.shell.confirm_action("Validate the cluster config?"):
+        # Confirm with user unless skipped
+        if not skip_confirmations and not self.shell.confirm_action("Validate the cluster config?"):
             raise OpenShiftInstallerError("Configuration validation cancelled by user")
 
     def _censor_secrets(self, content: str) -> str:
@@ -319,9 +322,12 @@ class OpenShiftInstaller:
 
             raise OpenShiftInstallerError(f"Failed to create ignition configs: {e}. Check {log_path} for details.")
 
-    def install_cluster(self) -> None:
+    def install_cluster(self, skip_confirmations: bool = False) -> None:
         """
         Install the OpenShift cluster.
+
+        Args:
+            skip_confirmations: Skip confirmation prompts
 
         Equivalent to the 'install' target.
 
@@ -343,8 +349,8 @@ class OpenShiftInstaller:
         # Create ignition configs
         self.create_ignition_configs()
 
-        # Confirm installation
-        if not self.shell.confirm_action("Create the cluster?"):
+        # Confirm installation unless skipped
+        if not skip_confirmations and not self.shell.confirm_action("Create the cluster?"):
             raise OpenShiftInstallerError("Cluster installation cancelled by user")
 
         # Install cluster with live output

@@ -184,9 +184,12 @@ class IBMClusterProvider:
         except ShellExecutionError as e:
             raise IBMClusterProviderError(f"Failed to create IBM manifests: {e}")
 
-    def deploy_ibm_cluster(self) -> None:
+    def deploy_ibm_cluster(self, skip_confirmations: bool = False) -> None:
         """
         Deploy a complete IBM cluster.
+
+        Args:
+            skip_confirmations: Skip all confirmation prompts
 
         Equivalent to the 'cluster_ibm' workflow.
 
@@ -217,7 +220,7 @@ class IBMClusterProvider:
 
             # Show configuration diff
             self.logger.info("Showing configuration diff...")
-            self.installer.show_config_diff()
+            self.installer.show_config_diff(skip_confirmations=skip_confirmations)
 
             # Create manifests
             self.logger.info("Creating OpenShift manifests...")
@@ -229,7 +232,7 @@ class IBMClusterProvider:
 
             # Install cluster
             self.logger.info("Installing cluster...")
-            self.installer.install_cluster()
+            self.installer.install_cluster(skip_confirmations=skip_confirmations)
 
             # Show kubeconfig info
             self.logger.info("Cluster installation completed!")

@@ -119,7 +119,7 @@ def cmd_deploy(args) -> int:
         manager = create_cluster_manager(args)
 
         # Deploy cluster (prerequisites are validated globally)
-        manager.deploy()
+        manager.deploy(skip_confirmations=args.yes)
 
         logging.info("Deployment completed successfully!")
         return 0
@@ -140,8 +140,8 @@ def cmd_uninstall(args) -> int:
     try:
         manager = create_cluster_manager(args)
 
-        # Confirm uninstallation unless forced
-        if not args.force:
+        # Confirm uninstallation unless skipped
+        if not args.yes:
             cluster_name = manager.config.cluster_name
             response = input(f"Are you sure you want to uninstall cluster '{cluster_name}'? [y/N]: ")
             if response.lower() not in ['y', 'yes']:
@@ -169,8 +169,8 @@ def cmd_cleanup(args) -> int:
     try:
         manager = create_cluster_manager(args)
 
-        # Confirm cleanup unless forced
-        if not args.force:
+        # Confirm cleanup unless skipped
+        if not args.yes:
             cluster_name = manager.config.cluster_name
             response = input(f"Are you sure you want to cleanup cluster '{cluster_name}' files? [y/N]: ")
             if response.lower() not in ['y', 'yes']:
@@ -287,7 +287,9 @@ def main():
 Examples:
   %(prog)s status                    Show cluster status
   %(prog)s deploy                    Deploy a new cluster
+  %(prog)s deploy -y                 Deploy without confirmations
   %(prog)s uninstall                 Uninstall cluster
+  %(prog)s uninstall -y              Uninstall without confirmations
   %(prog)s cleanup                   Clean up cluster files
   %(prog)s kubeconfig                Show kubeconfig commands
 
@@ -299,12 +301,16 @@ Examples:
 Configuration can be set via environment variables:
   CLUSTER_NAME, OCP_VERSION, IBM_REGION, IC_API_KEY,
   CONTROL_PLANE_MACHINE_TYPE, COMPUTE_PLANE_MACHINE_TYPE
+
+Use -y to skip all confirmation prompts for automated deployments.
         """
     )
 
     # Global options
     parser.add_argument('-v', '--verbose', action='store_true',
                        help='Enable verbose logging')
+    parser.add_argument('-y', '--yes', action='store_true',
+                       help='Skip all confirmation prompts')
     parser.add_argument('--cluster-name', metavar='NAME',
                        help='Cluster name (overrides CLUSTER_NAME)')
     parser.add_argument('--ocp-version', metavar='VERSION',
@@ -328,14 +334,10 @@ Configuration can be set via environment variables:
     subparsers.add_parser('deploy', help='Deploy a new cluster')
 
     # Uninstall command
-    uninstall_parser = subparsers.add_parser('uninstall', help='Uninstall cluster')
-    uninstall_parser.add_argument('-f', '--force', action='store_true',
-                                 help='Skip confirmation prompt')
+    subparsers.add_parser('uninstall', help='Uninstall cluster')
 
     # Cleanup command
-    cleanup_parser = subparsers.add_parser('cleanup', help='Clean up cluster files')
-    cleanup_parser.add_argument('-f', '--force', action='store_true',
-                               help='Skip confirmation prompt')
+    subparsers.add_parser('cleanup', help='Clean up cluster files')
 
     # Kubeconfig command
     subparsers.add_parser('kubeconfig', help='Show kubeconfig information')
