@@ -6,8 +6,8 @@ platform:
   base_domain: "ibm.rhperfscale.org"
 
   # Default machine types
-  default_control_plane_type: "bx3d-8x40"
-  default_compute_type: "bx3d-8x40"
+  default_control_plane_type: "bx3d-16x80"
+  default_compute_type: "bx3d-16x80"
 
   # IBM Cloud requirements
   credentials_mode: "Manual"
