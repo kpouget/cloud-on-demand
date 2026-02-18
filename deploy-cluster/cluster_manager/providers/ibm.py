@@ -182,7 +182,13 @@ class IBMClusterProvider:
             self.logger.info("IBM manifests and credentials created successfully")
 
         except ShellExecutionError as e:
-            raise IBMClusterProviderError(f"Failed to create IBM manifests: {e}")
+            error_msg = f"Failed to create IBM manifests: {e}"
+            if e.stderr:
+                error_msg += f"\n\nSTDERR:\n{e.stderr}"
+            if e.stdout:
+                error_msg += f"\n\nSTDOUT:\n{e.stdout}"
+            self.logger.error(error_msg)
+            raise IBMClusterProviderError(error_msg)
 
     def deploy_ibm_cluster(self, skip_confirmations: bool = False) -> None:
         """
@@ -314,10 +320,44 @@ class IBMClusterProvider:
         self.logger.info("Starting IBM cluster uninstallation")
 
         try:
+            # Clean up IBM Cloud service IDs first
+            self._cleanup_ibm_service_ids()
+
+            # Then uninstall the cluster
             self.installer.uninstall_cluster()
             self.logger.info("IBM cluster uninstallation completed")
         except OpenShiftInstallerError as e:
             raise IBMClusterProviderError(f"Failed to uninstall IBM cluster: {e}")
+
+    def _cleanup_ibm_service_ids(self) -> None:
+        """
+        Clean up IBM Cloud service IDs created during deployment.
+
+        Raises:
+            IBMClusterProviderError: If service ID cleanup fails
+        """
+        if not self.config.credentials_requests_dir.exists():
+            self.logger.info("Credentials requests directory not found, skipping service ID cleanup")
+            return
+
+        try:
+            self.logger.info("Cleaning up IBM Cloud service IDs...")
+            self.shell.run_command([
+                "ccoctl", "ibmcloud", "delete-service-id",
+                f"--credentials-requests-dir={self.config.credentials_requests_dir}",
+                f"--name={self.config.cluster_name}"
+            ])
+            self.logger.info("IBM Cloud service IDs cleaned up successfully")
+
+        except ShellExecutionError as e:
+            error_msg = f"Failed to cleanup IBM service IDs: {e}"
+            if e.stderr:
+                error_msg += f"\n\nSTDERR:\n{e.stderr}"
+            if e.stdout:
+                error_msg += f"\n\nSTDOUT:\n{e.stdout}"
+            self.logger.error(error_msg)
+            # Don't raise here - we want uninstall to continue even if service ID cleanup fails
+            self.logger.warning("Service ID cleanup failed, but continuing with cluster uninstall")
 
     def cleanup_ibm_cluster(self) -> None:
         """
