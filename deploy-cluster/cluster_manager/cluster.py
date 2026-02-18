@@ -175,7 +175,7 @@ class ClusterManager:
                 if hasattr(self.provider, 'create_manifests'):
                     self.provider.create_manifests()
 
-                self.installer.install_cluster(skip_confirmations=skip_confirmations)
+                self.installer.install_cluster()
 
             self.logger.info(f"Cluster {self.config.cluster_name} deployed successfully")
 

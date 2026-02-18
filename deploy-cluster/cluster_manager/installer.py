@@ -322,12 +322,9 @@ class OpenShiftInstaller:
 
             raise OpenShiftInstallerError(f"Failed to create ignition configs: {e}. Check {log_path} for details.")
 
-    def install_cluster(self, skip_confirmations: bool = False) -> None:
+    def install_cluster(self) -> None:
         """
         Install the OpenShift cluster.
-
-        Args:
-            skip_confirmations: Skip confirmation prompts
 
         Equivalent to the 'install' target.
 
@@ -348,10 +345,6 @@ class OpenShiftInstaller:
 
         # Create ignition configs
         self.create_ignition_configs()
-
-        # Confirm installation unless skipped
-        if not skip_confirmations and not self.shell.confirm_action("Create the cluster?"):
-            raise OpenShiftInstallerError("Cluster installation cancelled by user")
 
         # Install cluster with live output
         self.logger.info("Starting cluster installation...")

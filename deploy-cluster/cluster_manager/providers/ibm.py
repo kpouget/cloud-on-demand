@@ -232,7 +232,7 @@ class IBMClusterProvider:
 
             # Install cluster
             self.logger.info("Installing cluster...")
-            self.installer.install_cluster(skip_confirmations=skip_confirmations)
+            self.installer.install_cluster()
 
             # Show kubeconfig info
             self.logger.info("Cluster installation completed!")
