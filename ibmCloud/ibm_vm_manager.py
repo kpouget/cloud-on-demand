@@ -220,12 +220,12 @@ class IBMCloudVMManager:
         # Ensure var directories exist
         self._ensure_var_directories()
 
+        # Setup logging first (needed by _load_state)
+        self._setup_logging()
+
         # State file for persistence
         self.state_file = f"var/state/{config.project_name}_state.json"
         self.state = self._load_state()
-
-        # Setup logging
-        self._setup_logging()
 
     def _ensure_var_directories(self):
         """Create var and generated directories if they don't exist"""
@@ -256,10 +256,23 @@ class IBMCloudVMManager:
         if os.path.exists(self.state_file):
             try:
                 with open(self.state_file, 'r') as f:
-                    data = json.load(f)
+                    content = f.read().strip()
+                    if not content:
+                        self.logger.warning(f"State file is empty, removing it")
+                        os.remove(self.state_file)
+                        return None
+                    data = json.loads(content)
                     return VMState(**data)
             except (json.JSONDecodeError, TypeError) as e:
                 self.logger.warning(f"Could not load state file: {e}")
+                self.logger.info(f"Removing corrupted state file: {self.state_file}")
+                try:
+                    os.remove(self.state_file)
+                except:
+                    pass
+                return None
+            except Exception as e:
+                self.logger.warning(f"Unexpected error loading state file: {e}")
         return None
 
     def _save_state(self, state: VMState):
