@@ -1273,22 +1273,81 @@ class IBMCloudVMManager:
         security_group_id = self._verify_and_recover_security_group(vpc_id)
         floating_ip_id = self._verify_and_recover_floating_ip()
 
-        # Create VM instance with existing volume
+        # Debug: Log current state values
+        self.logger.info(f"State resource_group: {self.state.resource_group}")
+        self.logger.info(f"State volume_id: {self.state.volume_id}")
+        self.logger.info(f"VPC ID: {vpc_id}")
+        self.logger.info(f"Subnet ID: {subnet_id}")
+
+        # Fix resource group - convert name to ID if needed
+        resource_group_id = self.state.resource_group
+        if resource_group_id and not resource_group_id.startswith('r006-'):
+            # This appears to be a name, not an ID - let's get the proper ID
+            self.logger.info(f"Converting resource group name '{resource_group_id}' to ID...")
+            try:
+                rgs = self.resource_manager.list_resource_groups().get_result()
+                for rg in rgs['resources']:
+                    if rg['name'] == resource_group_id:
+                        resource_group_id = rg['id']
+                        self.logger.info(f"Found resource group ID: {resource_group_id}")
+                        break
+                else:
+                    raise ValueError(f"Resource group '{self.state.resource_group}' not found")
+            except Exception as e:
+                self.logger.error(f"Failed to resolve resource group ID: {e}")
+                raise ValueError(f"Cannot resolve resource group '{self.state.resource_group}': {e}")
+
+        self.logger.info(f"Using resource group ID: {resource_group_id}")
+
+        # Verify the volume exists and is available
+        try:
+            volume_info = self.vpc_client.get_volume(self.state.volume_id).get_result()
+            self.logger.info(f"Volume status: {volume_info.get('status')}, zone: {volume_info.get('zone', {}).get('name')}")
+
+            if volume_info.get('status') != 'available':
+                raise ValueError(f"Volume {self.state.volume_id} is not available (status: {volume_info.get('status')})")
+
+            # Check if volume is in the same zone
+            volume_zone = volume_info.get('zone', {}).get('name')
+            if volume_zone != self.config.zone:
+                self.logger.warning(f"Volume is in zone {volume_zone}, but target zone is {self.config.zone}")
+
+        except Exception as e:
+            self.logger.error(f"Failed to verify volume {self.state.volume_id}: {e}")
+            raise ValueError(f"Cannot recreate VM: volume verification failed - {e}")
+
+        # Validate all required IDs are present and valid
+        if not resource_group_id:
+            raise ValueError("Resource group ID is missing or invalid")
+        if not self.state.volume_id:
+            raise ValueError("Volume ID is missing from state")
+        if not vpc_id:
+            raise ValueError("VPC ID is missing")
+        if not subnet_id:
+            raise ValueError("Subnet ID is missing")
+
+        # Create VM instance with existing volume (using exact structure from working create_vm)
         instance_params = {
             'name': names['vm_name'],
             'profile': {'name': self.config.instance_profile},
             'zone': {'name': self.config.zone},
             'vpc': {'id': vpc_id},
-            'resource_group': {'id': self.state.resource_group},
+            'resource_group': {'id': resource_group_id},
             'boot_volume_attachment': {
                 'volume': {'id': self.state.volume_id},
                 'delete_volume_on_instance_delete': False
             },
             'primary_network_interface': {
-                'subnet': {'id': subnet_id},
-                'security_groups': [{'id': security_group_id}]
+                'subnet': {'id': subnet_id}
             }
         }
+
+        # Add user_data only if it exists
+        if self.config.user_data_script:
+            instance_params['user_data'] = self.config.user_data_script
+            self.logger.info("User data script included in instance parameters")
+        else:
+            self.logger.warning("No user_data_script found, proceeding without user data")
 
         # Add SSH key if available
         if public_key:
@@ -1305,8 +1364,40 @@ class IBMCloudVMManager:
 
         # Create the instance
         self.logger.info("🖥️ Submitting VM recreation request...")
-        instance_result = self.vpc_client.create_instance(instance_prototype=instance_params).get_result()
-        instance_id = instance_result['id']
+        # Debug: Log the exact parameters being sent to API (excluding sensitive user_data)
+        debug_params = {k: v for k, v in instance_params.items() if k != 'user_data'}
+        self.logger.info(f"Instance parameters: {debug_params}")
+
+        try:
+            import pdb;pdb.set_trace()
+            instance_result = self.vpc_client.create_instance(instance_prototype=instance_params).get_result()
+            instance_id = instance_result['id']
+            self.logger.info(f"✅ VM creation submitted successfully, instance ID: {instance_id}")
+        except Exception as e:
+            self.logger.error(f"❌ VM recreation failed: {e}")
+            self.logger.error(f"Failed with parameters: {debug_params}")
+            raise ValueError(f"VM recreation failed: {e}")
+
+        # Attach security group to the VM's network interface
+        self.logger.info("🛡️ Attaching security group to VM...")
+        try:
+            instance_details = self.vpc_client.get_instance(instance_id).get_result()
+            primary_ni_id = instance_details['primary_network_interface']['id']
+
+            # Use the correct SDK method for security group attachment
+            self.vpc_client.create_security_group_target_binding(
+                security_group_id=security_group_id,
+                id=primary_ni_id
+            )
+            self.logger.info("✅ Security group attached successfully")
+        except Exception as e:
+            self.logger.error(f"❌ Failed to attach security group: {e}")
+            self.logger.error("🗑️ Deleting VM due to networking failure...")
+            try:
+                self.vpc_client.delete_instance(instance_id)
+            except:
+                pass
+            raise ValueError(f"VM recreation failed: could not attach security group. {e}")
 
         # Wait for VM to be running
         self.logger.info("⏳ Waiting for VM to be running...")
