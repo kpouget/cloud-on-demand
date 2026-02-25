@@ -388,6 +388,11 @@ class OpenShiftInstaller:
             self.logger.error(f"Found {self.config.uninstall_log_path}")
             raise OpenShiftInstallerError("Cluster already uninstalled")
 
+        # Rename install.log to _install.log before starting uninstall
+        if self.config.install_log_path.exists():
+            self.logger.info(f"Renaming {self.config.install_log_path} to {self.config.renamed_install_log_path}")
+            self.config.install_log_path.rename(self.config.renamed_install_log_path)
+
         self.logger.info("Starting cluster uninstallation...")
 
         return_code = self.shell.run_command_with_live_output(
@@ -405,6 +410,11 @@ class OpenShiftInstaller:
             raise OpenShiftInstallerError(f"Cluster uninstallation failed with return code {return_code}")
 
         self.logger.info("Cluster uninstallation completed successfully")
+
+        # Remove the renamed install log after successful uninstall
+        if self.config.renamed_install_log_path.exists():
+            self.logger.info(f"Removing {self.config.renamed_install_log_path}")
+            self.config.renamed_install_log_path.unlink()
 
     def cleanup_cluster(self) -> None:
         """

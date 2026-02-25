@@ -170,6 +170,10 @@ class IBMClusterProvider:
                 release_image,
                 f"--to={self.config.credentials_requests_dir}"
             ])
+            # Clean up any leftover service IDs from previous failed deployments
+            self.logger.info("Cleaning up any existing IBM Cloud service IDs...")
+            self._cleanup_ibm_service_ids_if_exist()
+
             # Create IBM Cloud service IDs using ccoctl
             self.logger.info("Creating IBM Cloud service IDs...")
             self.shell.run_command([
@@ -365,6 +369,30 @@ class IBMClusterProvider:
             self.logger.error(error_msg)
             # Don't raise here - we want uninstall to continue even if service ID cleanup fails
             self.logger.warning("Service ID cleanup failed, but continuing with cluster uninstall")
+
+    def _cleanup_ibm_service_ids_if_exist(self) -> None:
+        """
+        Clean up any existing IBM Cloud service IDs before deployment.
+
+        This is a best-effort cleanup to handle leftover service IDs from
+        previous failed deployments. Silently continues if cleanup fails.
+        """
+        if not self.config.credentials_requests_dir.exists():
+            self.logger.debug("Credentials requests directory not found, skipping pre-deployment service ID cleanup")
+            return
+
+        try:
+            self.shell.run_command([
+                "ccoctl", "ibmcloud", "delete-service-id",
+                f"--credentials-requests-dir={self.config.credentials_requests_dir}",
+                f"--name={self.config.cluster_name}"
+            ])
+            self.logger.info("Pre-deployment service ID cleanup completed successfully")
+
+        except ShellExecutionError:
+            # Silently continue - this is just best-effort cleanup
+            # Service IDs might not exist, or there might be permission issues
+            self.logger.debug("Pre-deployment service ID cleanup failed (this is normal if no leftover service IDs exist)")
 
     def cleanup_ibm_cluster(self) -> None:
         """

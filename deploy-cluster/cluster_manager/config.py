@@ -227,6 +227,11 @@ class ClusterConfig:
         return self.cluster_path / "uninstall.log"
 
     @property
+    def renamed_install_log_path(self) -> Path:
+        """Path to the renamed installation log during uninstall."""
+        return self.cluster_path / "_install.log"
+
+    @property
     def credentials_requests_dir(self) -> Path:
         """Path to the credentials requests directory (IBM-specific)."""
         return self.cluster_path / "credreqs"
