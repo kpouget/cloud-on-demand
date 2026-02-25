@@ -205,6 +205,13 @@ class IBMClusterProvider:
         self.logger.info("Starting IBM cluster deployment")
 
         try:
+            # Check if cluster is already installed - fail early
+            if self.config.is_cluster_installed():
+                raise IBMClusterProviderError(
+                    f"Cluster already installed. Found {self.config.install_log_path}\n"
+                    f"Use 'uninstall' to remove existing cluster first."
+                )
+
             # Print initial status
             self.config.print_status()
 

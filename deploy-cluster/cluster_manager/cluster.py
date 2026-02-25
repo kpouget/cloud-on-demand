@@ -163,6 +163,13 @@ class ClusterManager:
                     self.provider.deploy_ibm_cluster()
             else:
                 # Generic deployment workflow
+                # Check if cluster is already installed - fail early
+                if self.config.is_cluster_installed():
+                    raise ClusterManagerError(
+                        f"Cluster already installed. Found {self.config.install_log_path}\n"
+                        f"Use 'uninstall' to remove existing cluster first."
+                    )
+
                 self.installer.ensure_installer()
                 self.installer.prepare_base_install_config()
 

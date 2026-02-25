@@ -333,10 +333,11 @@ class OpenShiftInstaller:
         """
         self.ensure_installer()
 
-        # Check if cluster is already installed
+        # Safety check if cluster is already installed (should be caught earlier)
         if self.config.is_cluster_installed():
-            self.logger.error(f"Found {self.config.install_log_path}")
-            raise OpenShiftInstallerError("Cluster already installed")
+            raise OpenShiftInstallerError(
+                f"Cluster already installed. Found {self.config.install_log_path}"
+            )
 
         # Backup install config
         if self.config.install_config_path.exists():
